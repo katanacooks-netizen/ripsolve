@@ -147,7 +147,7 @@ def StartWindDownOutcome : Prop :=
 
 /-! ## 3. The two old rows -/
 
-/-- Old `OracleRules`, word for word (`s.slot` is `slot`, reads of `s` at `ix.ptr + i` are reads of `ix` at `i`). -/
+/-- Old `OracleRules`, same formulas (`s.slot` is `slot`, reads of `s` at `ix.ptr + i` are reads of `ix` at `i`). -/
 def OracleRules (slot : UInt64) (ix : ByteArray) (pre post : Market) : Prop :=
   let price := byteArrayReadU64 ix 1
   let sign := byteArrayRead ix 9
