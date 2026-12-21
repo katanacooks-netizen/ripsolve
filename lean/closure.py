@@ -1,13 +1,20 @@
 #!/usr/bin/python3 -I
-"""Copy the .olean import closure of the given modules from a built tree (read only) into lean-lib/."""
-import re,os,sys,shutil
-OUT=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))+'/lean-lib'
+"""closure.py OUTDIR MODULE..: copy the .olean import closure from a built tree (read only) into OUTDIR.
+Files equal to one in lean-lib/ are hard links to it."""
+import re,os,sys,shutil,filecmp
+ROOT=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))+'/'; OUT=ROOT+sys.argv[1]
 T='/home/ubuntu/build-tree/bc2a0c6/src'; L=T+'/.lake/packages/lean-svm'
 def src(m):
     for r in (T,L):
         p=f"{r}/{m.replace('.','/')}.lean"
         if os.path.exists(p): return r,p
-seen={};todo=sys.argv[1:]
+def put(f,d):
+    o=ROOT+'lean-lib'+f.split('/lib/lean',1)[1]
+    if os.path.exists(d): os.remove(d)
+    if o!=d and os.path.exists(o) and filecmp.cmp(o,f,False): os.link(o,d)
+    else: shutil.copyfile(f,d)
+    assert filecmp.cmp(f,d,False), d+' changed while copying'
+seen={};todo=sys.argv[2:]
 while todo:
     m=todo.pop()
     if m in seen: continue
@@ -24,6 +31,6 @@ for m,s in seen.items():
     fs=[b+e for e in ('.olean','.olean.private','.olean.server','.ir') if os.path.exists(b+e)]
     if not fs: miss.append(m+' NO OLEAN')
     for f in fs:
-        d=OUT+f.split('/lib/lean',1)[1]; os.makedirs(os.path.dirname(d),exist_ok=True); shutil.copyfile(f,d)
+        d=OUT+f.split('/lib/lean',1)[1]; os.makedirs(os.path.dirname(d),exist_ok=True); put(f,d)
     tot+=sum(os.path.getsize(f) for f in fs)
 print(len(seen),tot/1e6,'MB',miss[:20])
