@@ -69,21 +69,41 @@ theorem word_put {d : ByteArray} {p : Nat} (hp : p % 8 = 0 ∧ p + 8 ≤ d.size)
     · next e => rw [← e]; exact Contract.byteArrayReadU64_patch_u64 h0.2
     · exact HandlerCpiWriteback.byteArrayReadU64_patch_disjoint hp.2 (by omega)
 
-/-- Everything a successful call says, before the handler's own definition is opened. -/
+/-- A successful call: some transaction on which the handler's `eval` succeeds, and its writes applied to the bytes. -/
 theorem Call.spec {ι α β : Type} {len : UInt64} {h : VerifiedHandlerEv ι len α β} {s t : World} (c : Call h s t) :
-    ∃ x : Query.Inputs ι, (x.acct h.target).data = s.data ∧ len.toNat ≤ x.ix.size ∧
-      (∀ p ∈ h.specs, p.2.Sat x p.1) ∧ ∃ a, h.read.eval x = .ok a ∧ ∃ b, (h.compute a s.slot).eval = .ok b ∧
-      t.data = put s.data (h.fields a s.slot b).words ∧ t.slot = s.slot := by
+    ∃ (x : Query.Inputs ι) (fs : Contract.Words) (ev : DeclEvent), (x.acct h.target).data = s.data ∧
+      h.toUpdateEv.eval x s.slot = .ok (fs, ev) ∧ t.data = put s.data fs ∧ t.slot = s.slot := by
   obtain ⟨x, db, fs, ev, hdb, hd, he, ht, hs⟩ := c
-  obtain ⟨hi, a, hf, b, hc, hw, _⟩ := (h.toUpdateEv.eval_ok_iff x s.slot fs ev).mp he
-  obtain ⟨hsat, _, hr⟩ := (VerifiedHandler.guardedRead_eval_ok_iff _ _ _ _ x a).mp hf
-  refine ⟨x, hd, hi, hsat, a, hr, b, hc, ?_, hs⟩
+  refine ⟨x, fs, ev, hd, he, ?_, hs⟩
   have hm : h.model x s.slot = Contract.words (x.key h.target) fs := by
     show Query.Update.contract _ (h.toUpdateEv.evalWords x s.slot) = _
     simp [UpdateEv.evalWords, he, Query.Update.contract]
     rfl
-  rw [ht, hm, apply_words, hdb, hd, ← hw]
-  rfl
+  rw [ht, hm, apply_words, hdb, hd]
+
+/-- `eval` succeeds exactly when the length, the account specs, the reads and the computation all do. -/
+theorem eval_iff {ι α β : Type} {len : UInt64} (h : VerifiedHandlerEv ι len α β) (x : Query.Inputs ι) (slot : UInt64)
+    (fs : Contract.Words) (ev : DeclEvent) :
+    h.toUpdateEv.eval x slot = .ok (fs, ev) ↔ len.toNat ≤ x.ix.size ∧ ∃ a, ((∀ p ∈ h.specs, p.2.Sat x p.1) ∧
+      (∀ p ∈ h.distinct, x.key p.1 ≠ x.key p.2) ∧ h.read.eval x = .ok a) ∧ ∃ b, (h.compute a slot).eval = .ok b ∧
+      (h.fields a slot b).words = fs ∧ h.event a slot b = ev := by
+  rw [h.toUpdateEv.eval_ok_iff]
+  constructor
+  · rintro ⟨hi, a, hf, r⟩; exact ⟨hi, a, (VerifiedHandler.guardedRead_eval_ok_iff _ _ _ _ x a).mp hf, r⟩
+  · rintro ⟨hi, a, hf, r⟩; exact ⟨hi, a, (VerifiedHandler.guardedRead_eval_ok_iff _ _ _ _ x a).mpr hf, r⟩
+
+/-- A rejected call: `eval` is an error, and the model changes no account. -/
+def Rejected {ι α β : Type} {len : UInt64} (h : VerifiedHandlerEv ι len α β) (x : Query.Inputs ι) (slot : UInt64) : Prop :=
+  (∃ e, h.toUpdateEv.eval x slot = .error e) ∧ ∀ db, (h.model x slot).apply db = db
+
+theorem rejected {ι α β : Type} {len : UInt64} (h : VerifiedHandlerEv ι len α β) (x : Query.Inputs ι) (slot : UInt64)
+    (no : ∀ fs ev, h.toUpdateEv.eval x slot ≠ .ok (fs, ev)) : Rejected h x slot := by
+  cases e : h.toUpdateEv.eval x slot with
+  | ok r => exact absurd e (no r.1 r.2)
+  | error c =>
+    refine ⟨⟨c, e⟩, fun db => ?_⟩
+    show (Query.Update.contract _ (h.toUpdateEv.evalWords x slot)).apply db = db
+    simp [UpdateEv.evalWords, e, Query.Update.contract, Contract.apply]
 
 theorem byte_word (d : ByteArray) (o j : Nat) (hj : j < 8) :
     (byteArrayRead d (o + j)).toUInt64 = (byteArrayReadU64 d o >>> (UInt64.ofNat (8 * j))) &&& 255 := by
@@ -113,8 +133,13 @@ theorem tag_word (d : ByteArray) (o : Nat) : (byteArrayReadU32 d o).toUInt64 = b
   rw [UInt64.toNat_and, h, Nat.and_two_pow_sub_one_eq_mod]
   simp
 
-theorem tag_eq {a b c : UInt64} (h : a = b &&& 0xFFFFFFFF) (e : a = c) : b >>> 0 &&& 0xFFFFFFFF = c := by
-  simpa using h.symm.trans e
+theorem byte_iff (d : ByteArray) (o j : Nat) (hj : j < 8) (n : UInt8) :
+    byteArrayRead d (o + j) = n ↔ (byteArrayReadU64 d o >>> UInt64.ofNat (8 * j)) &&& 255 = n.toUInt64 := by
+  rw [← byte_word d o j hj, UInt8.toUInt64_inj]
+
+theorem tag_iff (d : ByteArray) (o : Nat) (n : UInt32) :
+    byteArrayReadU32 d o = n ↔ (byteArrayReadU64 d o >>> 0) &&& 0xFFFFFFFF = n.toUInt64 := by
+  rw [show byteArrayReadU64 d o >>> 0 = byteArrayReadU64 d o by simp, ← tag_word, UInt32.toUInt64_inj]
 
 theorem shr_or (a b n : UInt64) : (a ||| b) >>> n = a >>> n ||| b >>> n := by
   apply UInt64.toBitVec_inj.mp; simp [BitVec.ushiftRight_or_distrib]
@@ -143,12 +168,13 @@ macro "refine_ands" : tactic => `(tactic| repeat' apply And.intro)
 /-- Closes the leaves of generated proofs: masks and bytes by folding constants, order and sums by omega. -/
 macro "rip" : tactic => `(tactic| first
   | assumption
+  | grind
+  | (simp only [shr_or, shr_and, or_and, UInt64.and_assoc] at *; grind)
   | (simp_all [shr_or, shr_and, or_and, UInt64.and_assoc]; done)
   | ((try simp only [shr_or, shr_and, or_and, UInt64.and_assoc] at *)
      (try simp_all only [])
      simp only [UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le, ge_iff_le, gt_iff_lt] at *
      repeat' split at *
-     all_goals (simp only [UInt64.toNat_add, UInt64.toNat_sub, UInt64.toNat_ofNat] at *; omega))
-  | grind)
+     all_goals (simp only [UInt64.toNat_add, UInt64.toNat_sub, UInt64.toNat_ofNat] at *; omega)))
 
 end Ripsolve

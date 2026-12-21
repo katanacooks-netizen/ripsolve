@@ -15,7 +15,7 @@ WHAT YOU TRUST when you rely on this file (everything else is checked by Lean):
 Not trusted: ripsolve, z3, the rule dump, the generator of this file.
 -/
 namespace Ripsolve.Op14
-open LeanSVM LeanSVM.Verify LeanSVM.Verify.Query LeanSVM.Verify.VerifiedHandler LeanSVM.Verify.DslEvent
+open LeanSVM LeanSVM.Verify LeanSVM.Verify.Query LeanSVM.Verify.VerifiedHandler LeanSVM.Verify.DslEvent LeanSVM.Verify.HandlerContract
 open Percolator.Core.Impl
 set_option linter.unusedSimpArgs false
 set_option linter.unusedVariables false
@@ -29,37 +29,82 @@ abbrev market_lastOracleSlot (s : World) : UInt64 := s.word 88
 /-- `market.maxStaleness` -/
 abbrev market_maxStaleness (s : World) : UInt64 := s.word 112
 
-/-- What a successful `startWindDownHandler` did, read off the handler itself. Also required, and not used below:
-    (1 <= ixLen); writable0; marketAcct.ours -/
-theorem startWindDown_rule {s t : World} (h : Call startWindDownHandler s t) :
+/-- Everything `startWindDownHandler` checks, on the transaction `x`, the target account's bytes and the clock `s`. -/
+def startWindDown_checks (x : Query.Inputs (Fin 1)) (s : World) : Prop :=
+    (1 ≤ x.ix.size) ∧
+    (x.writable 0 = true) ∧
+    ((x.acct 0).owner = x.pid) ∧
     ((464 : UInt64) ≤ s.size) ∧
     ((((s.word 0) >>> (0 : UInt64)) &&& (4294967295 : UInt64)) = (1347701581 : UInt64)) ∧
     (s.size = (464 : UInt64)) ∧
     ((((s.word 0) >>> (32 : UInt64)) &&& (255 : UInt64)) = (0 : UInt64)) ∧
-    ((market_maxStaleness s) < (if ((market_lastOracleSlot s) ≤ s.slot) then (s.slot - (market_lastOracleSlot s)) else (0 : UInt64))) ∧
-    464 ≤ s.data.size ∧ t.slot = s.slot ∧ t.data = put s.data [((0 : UInt64), ((s.word 0) &&& (18446742978492891135 : UInt64)) ||| (4294967296 : UInt64))] := by
-  obtain ⟨x, hd, hi, hsat, a, hr, b, hc, ht, hs⟩ := h.spec
-  replace hsat := hsat (0, marketSpec) (by simp [startWindDownHandler])
-  simp only [startWindDownHandler] at hd hr hc ht hsat
-  svm_query_ok [Scalar.eval_ok_require] at hr hc
-  have hm := hsat.minSize (by decide)
-  have hg := hsat.tag _ _ rfl
-  rw [hd] at *
-  obtain ⟨r1, r2, rfl⟩ := hr
-  obtain ⟨c1, rfl⟩ := hc
-  exact ⟨hm,
-    tag_eq (tag_word s.data 0) (congrArg UInt32.toUInt64 hg),
-    r1,
-    (byte_word s.data 0 4 (by decide)).symm.trans (congrArg UInt8.toUInt64 r2),
-    c1, u64_le_ofNat_le hm, hs, ht⟩
+    ((market_maxStaleness s) < (if ((market_lastOracleSlot s) ≤ s.slot) then (s.slot - (market_lastOracleSlot s)) else (0 : UInt64)))
+
+/-- The words it writes. -/
+def startWindDown_writes (s : World) : Contract.Words :=
+    [((0 : UInt64), ((s.word 0) &&& (18446742978492891135 : UInt64)) ||| (4294967296 : UInt64))]
+
+/-- The handler succeeds EXACTLY when the checks hold, and then writes exactly these words and logs nothing. -/
+theorem startWindDown_iff {x : Query.Inputs (Fin 1)} {s : World} (hd : (x.acct 0).data = s.data) (fs : Contract.Words) (ev : DeclEvent) :
+    startWindDownHandler.toUpdateEv.eval x s.slot = .ok (fs, ev) ↔ startWindDown_checks x s ∧ fs = startWindDown_writes s ∧ ev = none := by
+  rw [eval_iff]
+  constructor
+  · rintro ⟨hi, a, ⟨hsat, _, hr⟩, b, hc, rfl, rfl⟩
+    have s0 := hsat (0, marketSpec) (by simp [startWindDownHandler])
+    have m0 := s0.minSize (by decide)
+    have g0 := s0.tag _ _ rfl
+    simp only [startWindDownHandler] at hr hc
+    svm_query_ok [Scalar.eval_ok_require] at hr hc
+    simp only [hd] at hr m0 g0
+    obtain ⟨r1, r2, rfl⟩ := hr
+    obtain ⟨c1, rfl⟩ := hc
+    exact ⟨⟨hi,
+      s0.writable rfl,
+      s0.owner,
+      m0,
+      (tag_iff s.data 0 1347701581).mp g0,
+      r1,
+      (byte_iff s.data 0 4 (by decide) 0).mp r2,
+      c1⟩, rfl, rfl⟩
+  · rintro ⟨⟨k1, k2, k3, k4, k5, k6, k7, k8⟩, rfl, rfl⟩
+    refine ⟨k1, ?_⟩
+    have s0 : AccountSpec.Sat x 0 marketSpec := by
+      refine {
+        writable := fun _ => k2,
+        signer := fun h => (by cases h),
+        owner := k3,
+        minSize := fun _ => (by rw [hd]; exact k4),
+        magic := fun _ _ h => (by cases h),
+        tag := fun _ _ h => by
+          simp only [marketSpec, Option.some.injEq, Prod.mk.injEq] at h
+          obtain ⟨rfl, rfl⟩ := h
+          rw [hd]
+          exact (tag_iff s.data 0 1347701581).mpr k5
+      }
+    have hs : ∀ p ∈ startWindDownHandler.specs, p.2.Sat x p.1 := by
+      intro p hp
+      simp only [startWindDownHandler, List.mem_cons, List.not_mem_nil, or_false] at hp
+      rcases hp with rfl <;> first | exact s0 
+    simp only [startWindDownHandler] at hs ⊢
+    svm_query_ok [Scalar.eval_ok_require]
+    simp only [hd]
+    refine ⟨_, ⟨hs, fun p hp => (List.not_mem_nil hp).elim, k6, (byte_iff s.data 0 4 (by decide) 0).mpr k7, rfl⟩, _, ⟨k8, rfl⟩, ?_⟩
+    first | rfl | exact ⟨rfl, rfl⟩
+
+theorem startWindDown_rule {s t : World} (h : Call startWindDownHandler s t) :
+    ∃ x, startWindDown_checks x s ∧ t.slot = s.slot ∧ t.data = put s.data (startWindDown_writes s) := by
+  obtain ⟨x, fs, ev, hd, he, ht, hs⟩ := h.spec
+  obtain ⟨hc, rfl, _⟩ := (startWindDown_iff hd fs ev).mp he
+  exact ⟨x, hc, hs, ht⟩
 
 theorem startWindDown_word {s t : World} (h : Call startWindDownHandler s t) (p : Nat) (h8 : p % 8 = 0) (hp : p + 8 ≤ 464) :
-    t.word p = look p [((0 : UInt64), ((s.word 0) &&& (18446742978492891135 : UInt64)) ||| (4294967296 : UInt64))] (s.word p) := by
-  obtain ⟨_, _, _, _, _, hsz, _, ht⟩ := startWindDown_rule h
+    t.word p = look p (startWindDown_writes s) (s.word p) := by
+  obtain ⟨x, ⟨q1, q2, q3, q4, q5, q6, q7, q8⟩, _, ht⟩ := startWindDown_rule h
+  have hsz : 464 ≤ s.data.size := u64_le_ofNat_le q4
   rw [World.word, ht]
   refine word_put ⟨h8, by omega⟩ _ ?_
   intro f hf
-  simp only [List.mem_cons, List.not_mem_nil, or_false] at hf
+  simp only [startWindDown_writes, List.mem_cons, List.not_mem_nil, or_false] at hf
   rcases hf with rfl <;> exact ⟨rfl, Nat.le_trans (Nat.le_of_ble_eq_true rfl) hsz⟩
 
 /-- promise startWindDown wasStale: old(market.status) == ACTIVE and sat_add(old(market.lastOracleSlot), old(market.maxStaleness)) < clock.slot -/
@@ -68,8 +113,8 @@ theorem startWindDown_wasStale {s t : World} (h : Call startWindDownHandler s t)
   have w0 := startWindDown_word h 0 (by decide) (by decide)
   have w88 := startWindDown_word h 88 (by decide) (by decide)
   have w112 := startWindDown_word h 112 (by decide) (by decide)
-  simp only [look, UInt64.reduceToNat, Nat.reduceEqDiff, ite_true, ite_false] at w0 w88 w112
-  obtain ⟨q1, q2, q3, q4, q5, _, hs, _⟩ := startWindDown_rule h
+  simp only [startWindDown_writes, look, UInt64.reduceToNat, Nat.reduceEqDiff, ite_true, ite_false] at w0 w88 w112
+  obtain ⟨x, ⟨q1, q2, q3, q4, q5, q6, q7, q8⟩, hs, _⟩ := startWindDown_rule h
   simp only [market_magic, market_status, market_lastOracleSlot, market_maxStaleness] at *
   refine_ands <;> rip
 
@@ -134,10 +179,28 @@ theorem startWindDown_onlyStatus {s t : World} (h : Call startWindDownHandler s 
   have w440 := startWindDown_word h 440 (by decide) (by decide)
   have w448 := startWindDown_word h 448 (by decide) (by decide)
   have w456 := startWindDown_word h 456 (by decide) (by decide)
-  simp only [look, UInt64.reduceToNat, Nat.reduceEqDiff, ite_true, ite_false] at w0 w8 w16 w24 w32 w40 w48 w56 w64 w72 w80 w88 w96 w104 w112 w120 w128 w136 w144 w152 w160 w168 w176 w184 w192 w200 w208 w216 w224 w232 w240 w248 w256 w264 w272 w280 w288 w296 w304 w312 w320 w328 w336 w344 w352 w360 w368 w376 w384 w392 w400 w408 w416 w424 w432 w440 w448 w456
-  obtain ⟨q1, q2, q3, q4, q5, _, hs, _⟩ := startWindDown_rule h
+  simp only [startWindDown_writes, look, UInt64.reduceToNat, Nat.reduceEqDiff, ite_true, ite_false] at w0 w8 w16 w24 w32 w40 w48 w56 w64 w72 w80 w88 w96 w104 w112 w120 w128 w136 w144 w152 w160 w168 w176 w184 w192 w200 w208 w216 w224 w232 w240 w248 w256 w264 w272 w280 w288 w296 w304 w312 w320 w328 w336 w344 w352 w360 w368 w376 w384 w392 w400 w408 w416 w424 w432 w440 w448 w456
+  obtain ⟨x, ⟨q1, q2, q3, q4, q5, q6, q7, q8⟩, hs, _⟩ := startWindDown_rule h
   simp only [market_magic, market_status, market_lastOracleSlot, market_maxStaleness] at *
   refine_ands <;> rip
+
+/-- succeeds startWindDown anyone: ixLen >= 1 and writable0 and marketAcct.ours and marketAcct.size == 464 and market.magic == MAGIC_MARKET and market.status == ACTIVE and stale -/
+theorem startWindDown_succeeds_anyone {x : Query.Inputs (Fin 1)} {s : World} (hd : (x.acct 0).data = s.data)
+    (h : ((((((1 ≤ x.ix.size) ∧ (x.writable 0 = true)) ∧ ((x.acct 0).owner = x.pid)) ∧ (s.size = (464 : UInt64))) ∧ ((market_magic s) = (1347701581 : UInt64))) ∧ ((market_status s) = (0 : UInt64))) ∧ ((if ((market_lastOracleSlot s).toNat + (market_maxStaleness s).toNat < 18446744073709551616) then ((market_lastOracleSlot s) + (market_maxStaleness s)) else (18446744073709551615 : UInt64)) < s.slot)) :
+    startWindDownHandler.toUpdateEv.eval x s.slot = .ok (startWindDown_writes s, none) := by
+  refine (startWindDown_iff hd _ _).mpr ⟨?_, rfl, rfl⟩
+  simp only [startWindDown_checks, market_magic, market_status, market_lastOracleSlot, market_maxStaleness] at *
+  refine_ands <;> rip
+
+/-- rejects startWindDown freshOrLeft: market.status != ACTIVE or not stale -/
+theorem startWindDown_rejects_freshOrLeft {x : Query.Inputs (Fin 1)} {s : World} (hd : (x.acct 0).data = s.data)
+    (h : (¬((market_status s) = (0 : UInt64))) ∨ (¬((if ((market_lastOracleSlot s).toNat + (market_maxStaleness s).toNat < 18446744073709551616) then ((market_lastOracleSlot s) + (market_maxStaleness s)) else (18446744073709551615 : UInt64)) < s.slot))) :
+    Rejected startWindDownHandler x s.slot := by
+  refine rejected _ _ _ fun fs ev e => ?_
+  obtain ⟨⟨q1, q2, q3, q4, q5, q6, q7, q8⟩, _, _⟩ := (startWindDown_iff hd _ _).mp e
+  simp only [market_magic, market_status, market_lastOracleSlot, market_maxStaleness] at *
+  exfalso
+  rip
 
 /-- The world, plus one flag per `history` line: has the condition been true at some point? -/
 structure St extends World where
@@ -170,8 +233,8 @@ theorem inv_step (s t : St) (i : Inv s) (h : Step s t) : Inv t := by
   · have w0 := startWindDown_word h 0 (by decide) (by decide)
     have w88 := startWindDown_word h 88 (by decide) (by decide)
     have w112 := startWindDown_word h 112 (by decide) (by decide)
-    simp only [look, UInt64.reduceToNat, Nat.reduceEqDiff, ite_true, ite_false] at w0 w88 w112
-    obtain ⟨q1, q2, q3, q4, q5, _, hs, _⟩ := startWindDown_rule h
+    simp only [startWindDown_writes, look, UInt64.reduceToNat, Nat.reduceEqDiff, ite_true, ite_false] at w0 w88 w112
+    obtain ⟨x, ⟨q1, q2, q3, q4, q5, q6, q7, q8⟩, hs, _⟩ := startWindDown_rule h
     clear h
     simp only [Inv, Init, market_magic, market_status, market_lastOracleSlot, market_maxStaleness] at *
     refine_ands <;> rip
@@ -205,9 +268,11 @@ theorem startWindDown_happens : ∃ s t : St, Reach Init Step s ∧ Call startWi
   obtain ⟨t, c⟩ := Call.exists startWindDownHandler ⟨d, 594872174⟩ 1 (by decide +kernel)
   exact ⟨_, ⟨t, false⟩, .next (.start i) r, c⟩
 
-#print axioms startWindDown_rule
+#print axioms startWindDown_iff
 #print axioms startWindDown_wasStale
 #print axioms startWindDown_onlyStatus
+#print axioms startWindDown_succeeds_anyone
+#print axioms startWindDown_rejects_freshOrLeft
 #print axioms always_neverActiveAgain
 #print axioms always_staleForever
 #print axioms startWindDown_happens

@@ -54,6 +54,7 @@ pub struct Program {
     pub env: Option<usize>,
     pub history: Vec<(String, Hist, String)>, // name, meaning, text of the condition
     pub promises: Vec<(String, String, Id, String)>, // op or "always", name, expr, text
+    pub calls: Vec<(bool, String, String, Id, String)>, // succeeds (else rejects), op, name, condition before, text
     pub flats: Vec<Flat>,
     pub handlers: Vec<(String, String, String)>, // op, Lean handler, Lean module
 }
@@ -184,7 +185,12 @@ impl Program {
             }
         }
         for l in &specs {
-            if let Some(r) = l.strip_prefix("promise ") {
+            if let Some((yes, r)) = l.strip_prefix("succeeds ").map(|r| (true, r)).or(l.strip_prefix("rejects ").map(|r| (false, r))) {
+                let (h, e) = r.split_once(':').ok_or("succeeds OP NAME: condition")?;
+                let (op, n) = h.trim().split_once(' ').ok_or("succeeds OP NAME: condition")?;
+                let id = p.spec_expr(e)?;
+                p.calls.push((yes, op.into(), n.trim().into(), id, e.trim().into()));
+            } else if let Some(r) = l.strip_prefix("promise ") {
                 let (h, e) = r.split_once(':').ok_or("promise")?;
                 let (op, n) = h.trim().split_once(' ').ok_or("promise OP NAME:")?;
                 let id = p.spec_expr(e)?;
@@ -305,6 +311,15 @@ pub fn subst(e: Id, f: &dyn Fn(&str) -> Option<Id>, sums: &HashMap<Id, Id>) -> R
 }
 
 struct Flatten<'a> { p: &'a Program, items: Vec<Item>, count: HashMap<String, usize>, lets: HashMap<Sym, Kind> }
+impl Flat {
+    /// Without lets: requirements and final values over the state before and the arguments.
+    pub fn inline(&self) -> (Vec<Id>, HashMap<String, Id>) {
+        let (mut m, mut req) = (HashMap::new(), vec![]);
+        let sub = |e: Id, m: &HashMap<Id, Id>| rewrite(e, &mut m.clone(), &mut |_, _| None);
+        for i in &self.items { match i { Item::Let(s, e) => { let v = sub(*e, &m); m.insert(var(*s), v); } Item::Req(e, _, _) | Item::Ob(e, _, _) => req.push(sub(*e, &m)) } }
+        (req, self.cur.iter().map(|(k, e)| (k.clone(), sub(*e, &m))).collect())
+    }
+}
 impl Flatten<'_> {
     fn bind(&mut self, n: &str, e: Id, k: Kind) -> Id {
         let c = self.count.entry(n.into()).or_insert(0);
@@ -466,6 +481,7 @@ impl P<'_> {
             let mut a = vec![];
             while !self.eat(")") { a.push(self.imp()?); if !self.eat(",") { self.need(")")?; break; } }
             let (o, n) = match t.as_str() {
+                "mulDivFits" => (MdOk, 3), "mulDivCeilFits" => (McOk, 3), "addFits" => (AddOk, 2), "mulFits" => (MulOk, 2),
                 "mulDiv" => (Mdf, 3), "mulDivCeil" => (Mdc, 3), "old" => (Old, 1), "sum" => (Sum, 1), "checked_add" => (CAdd, 2),
                 "sat_add" => (SAdd, 2), "checked_sub" => (CSub, 2), "checked_mul" => (CMul, 2), "min" => (Le, 2), "max" => (Lt, 2), _ => bail!("unknown function {t}") };
             if a.len() != n { bail!("{t} takes {n} argument(s)") }

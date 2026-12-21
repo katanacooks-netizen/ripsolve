@@ -72,7 +72,15 @@ impl Goals {
         g.ctx.push(c.clone());
         c.name = "static".into();
         c.items = g.sum_lets(p, &m, "")?;
-        g.ctx.push(c);
+        g.ctx.push(c.clone());
+        // questions about whether a call goes through: any state, any arguments, no requirement assumed
+        for (yes, op, n, ..) in &p.calls {
+            let f = p.flats.iter().find(|f| f.name == *op).ok_or(format!("no op {op}"))?;
+            let mut k = c.clone();
+            k.name = format!("{} {op} {n}", if *yes { "succeeds" } else { "rejects" });
+            k.base.extend(f.args.iter().copied());
+            g.ctx.push(k);
+        }
         Ok(g)
     }
 
@@ -127,6 +135,13 @@ impl Goals {
                 let c = p.ops.iter().position(|x| x.0 == *op).ok_or(format!("promise about unknown op {op}"))?;
                 out.push(Goal { name: format!("{op}.{n}"), ctx: c, e: self.about_op(p, c, *e).map_err(|x| format!("promise {n}: {x}"))?, upto: self.ctx[c].items.len(), invs: true, always: None });
             }
+        }
+        for (k, (yes, op, _, e, _)) in p.calls.iter().enumerate() {
+            let c = self.stat + 1 + k;
+            let args: std::collections::HashSet<String> = p.flats.iter().find(|f| f.name == *op).unwrap().args.iter().map(|a| name(a.0)).collect();
+            let when = subst(*e, &|x| (p.field(x).is_some() || args.contains(x)).then(|| ir::v(x)), &self.sum_map(""))?;
+            let ok = conj(p.flats.iter().find(|f| f.name == *op).unwrap().inline().0);
+            out.push(Goal { name: self.ctx[c].name.replace(' ', "."), ctx: c, e: mk(Op::Imp, &[when, if *yes { ok } else { mk(Op::Not, &[ok]) }]), upto: self.ctx[c].items.len(), invs: true, always: None });
         }
         for (c, cx) in self.ctx.iter().enumerate() {
             for (i, it) in cx.items.iter().enumerate() {

@@ -33,6 +33,7 @@ op startWindDown(ixLen: u64, writable0: bool):
     require(((market.w0 >> 0 & 4294967295) == 1347701581), '100')
     require((marketAcct.size == 464), '17179869184')
     require(((market.w0 >> 32 & 255) == 0), '101')
-    require((market.w112 < ((clock.slot - market.w88) if (market.w88 <= clock.slot) else 0)), '105')
+    age_7 = ((clock.slot - market.w88) if (market.w88 <= clock.slot) else 0)
+    require((market.w112 < age_7), '105')
     new0 = ((market.w0 & 18446742978492891135) | 4294967296)
     market.w0 = new0
