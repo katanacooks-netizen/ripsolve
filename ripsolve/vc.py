@@ -1,5 +1,5 @@
 """Proof goals as straight-line verification conditions, and the concrete (exact arithmetic) evaluator."""
-from .lang import U64, MAXV, Flat, LangError, names, show, subst, typeof
+from .lang import U64, MAXV, Flat, LangError, history_init, names, show, subst, typeof
 
 T = ('t', True)
 
@@ -24,11 +24,21 @@ def py(e):
     if t == 'ite': return f"({py(e[2])} if {py(e[1])} else {py(e[3])})"
     if t == '=>': return f"(not {py(e[1])} or {py(e[2])})"
     if t == 'mdf': return f"mdf({', '.join(map(py, e[1:]))})"
+    if t == 'ext': return f"({py(e[1])} >> {e[2]} & {2**e[3] - 1})"
+    if t == 'bnot': return f"({py(e[1])} ^ {U64})"
+    if t in PYFN: return f"{t}({', '.join(map(py, e[1:]))})"
+    if BV[0] and t in ('+', '-', '*'): return f"(({py(e[1])} {t} {py(e[2])}) & {U64})"
+    t = {'band': '&', 'bor': '|', 'shr': '>>'}.get(t, t)
     if t == 'mdc': return f"mdc({', '.join(map(py, e[1:]))})"
     return f"({py(e[1])} {t} {py(e[2])})"
 
 
-ENV = {'mdf': lambda a, b, d: a * b // d if d else 0, 'mdc': lambda a, b, d: -(-a * b // d) if d else 0}
+BV = [False]       # set once per process: wrapping 64-bit arithmetic (rules copied from DSL handlers) or exact integers
+_ok = lambda q: 0 <= q <= U64
+PYFN = {'shl': lambda a, b: (a << b % 64) & U64, 'udiv': lambda a, b: a // b if b else 0,
+        'addok': lambda a, b: a + b <= U64, 'mulok': lambda a, b: a * b <= U64,
+        'mdok': lambda a, b, d: d != 0 and _ok(a * b // d), 'mcok': lambda a, b, d: d != 0 and _ok(-(-a * b // d))}
+ENV = {**PYFN, 'mdf': lambda a, b, d: a * b // d if d else 0, 'mdc': lambda a, b, d: -(-a * b // d) if d else 0}
 
 
 def compile_fn(lines):
@@ -75,6 +85,7 @@ class VC:
 class Goals:
     def __init__(self, prog):
         self.p = prog
+        BV[0] = prog.bv
         self.flats = {op: Flat(prog, op) for op in prog.ops}
         self.sumlist = prog.sums()
         assigned = {it[1].split('#')[0] for f in self.flats.values() for it in f.items if it[0] == 'let'}
@@ -86,7 +97,8 @@ class Goals:
 
     def check_types(self):
         for (op, n), e in self.p.promises.items():
-            self.scope(op, e)
+            if op != 'always':
+                self.scope(op, e)
         for op, n, e in self.p.asserts:
             self.scope(op, e)
 
@@ -192,6 +204,7 @@ class Goals:
         pre, oth = self.pre_map(), self.pre_map(other=True)
         items = [('asm', 'init', subst(i, m)) for i in self.p.init for m in (pre, oth)]
         items += [('asm', f'ghost {g} starts at {v}', ('==', ('v', g), ('n', v))) for g, v in self.p.ghosts.items()]
+        items += [('asm', f'history {h}', ('==', ('v', h), history_init(x, pre))) for h, x in self.p.history.items()]
         items += [('let', f'sum{k}', ('n', 0)) for k in range(len(self.sumlist))]
         return VC(name, self.base(), items, subst(e, pre), self.p.fields)
 

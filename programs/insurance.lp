@@ -198,7 +198,7 @@ op close(owner: key, signed: bool):
     receipt.exitCap = 0
 
 # Everything the module does not control: Core moves cash, a market is closed or re-created, time passes.
-op world(genuine: bool, active: bool, id: u64, insurance: u64, fronted: u64, buffer: u64, tokens: u64, slot: u64):
+env world(genuine: bool, active: bool, id: u64, insurance: u64, fronted: u64, buffer: u64, tokens: u64, slot: u64):
     require(slot >= clock.slot)
     market.genuine = genuine
     market.active = active
