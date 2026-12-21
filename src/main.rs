@@ -1,10 +1,13 @@
 //! ripsolve: a daemon with one loaded program, and a thin client.
-mod db; mod ir; mod parse; mod search; mod smt; mod templates; mod text; mod vc;
+mod db; mod ir; mod lean; mod parse; mod search; mod smt; mod templates; mod text; mod vc;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 const USAGE: &str = "ripsolve PROGRAM open | why NODE | feed 'name: expr' ... (or lines on stdin) | infer [N] | log | reset | stop
+ripsolve PROGRAM import RULE.json OP MODULE   put a rule dumped from Lean in place of op OP
+ripsolve PROGRAM diff RULE.json OP            is the dumped rule the same as op OP?
+ripsolve PROGRAM lean RULE.json OP            Lean proofs of every proved promise, on stdout
   --more  uncapped output      --json  the JSON record";
 
 fn answer(d: &mut db::DB, q: &Value) -> parse::Res<(String, Value)> {
@@ -58,6 +61,10 @@ fn main() {
     });
     let _ = std::fs::create_dir_all(format!("{root}/.state"));
     if has("--serve") { if let Err(e) = serve(&root, &pos[0]) { eprintln!("{e}") } return; }
+    if pos.len() >= 2 && ["import", "diff", "lean"].contains(&pos[1].as_str()) {
+        match lean::command(&root, &pos) { Ok(t) => println!("{t}"), Err(e) => { eprintln!("error: {e}"); std::process::exit(1) } }
+        return;
+    }
     if pos.len() < 2 { eprintln!("{USAGE}"); std::process::exit(2) }
     let sock = format!("{root}/.state/{}.sock", pos[0]);
     let mut s = UnixStream::connect(&sock);

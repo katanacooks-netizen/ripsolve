@@ -55,6 +55,7 @@ pub struct Program {
     pub history: Vec<(String, Hist, String)>, // name, meaning, text of the condition
     pub promises: Vec<(String, String, Id, String)>, // op or "always", name, expr, text
     pub flats: Vec<Flat>,
+    pub handlers: Vec<(String, String, String)>, // op, Lean handler, Lean module
 }
 
 fn strip(l: &str) -> &str { l.split('#').next().unwrap().trim_end() }
@@ -150,6 +151,7 @@ impl Program {
                     p.layouts.push((t[1].into(), lay));
                 }
                 "pred" => p.pred(l)?,
+                "handler" => { let t: Vec<&str> = l.split_whitespace().collect(); p.handlers.push((t[1].into(), t[3].into(), t[5].into())) } // handler OP = NAME in MODULE
                 "init" => { let e = p.expr(after(l, "init"))?; p.init.push(e) }
                 "op" | "env" | "contract" => {
                     let h = after(l, w);

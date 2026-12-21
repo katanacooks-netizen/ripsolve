@@ -37,7 +37,7 @@ layout market 464:
     fundingCfg: u64 @ 344
     premiumEwma: u64 @ 352
 
-account acct:
+account marketAcct:
     size: u64                     # data length of the market account
     ours: bool                    # owner == program id
 
@@ -46,18 +46,19 @@ account clock:
 
 # A market fresh from CreateMarket (Audit: CreateMarketInitAndDexId): right account, ACTIVE, oracle just set.
 init market.magic == MAGIC_MARKET and market.status == ACTIVE
-init acct.size == MARKET_SIZE and acct.ours
+init marketAcct.size == MARKET_SIZE and marketAcct.ours
 init market.lastOracleSlot == clock.slot
 
-contract marketSpec(writable: bool):
-    require(writable, 'invalidAccountData')
-    require(acct.ours, 'illegalOwner')
-    require(acct.size >= MARKET_SIZE, 'invalidAccountData')
+contract marketSpec(writable0: bool):
+    require(writable0, 'invalidAccountData')
+    require(marketAcct.ours, 'illegalOwner')
+    require(marketAcct.size >= MARKET_SIZE, 'invalidAccountData')
     require(market.magic == MAGIC_MARKET, 'invalidMagic')
 
-op startWindDown(writable: bool):
-    marketSpec(writable)
-    require(acct.size == MARKET_SIZE, 'invalidAccountData')
+op startWindDown(ixLen: u64, writable0: bool):
+    require(ixLen >= 1, 'invalidInstructionData')   # missing in the first hand copy; found by `ripsolve core diff`
+    marketSpec(writable0)
+    require(marketAcct.size == MARKET_SIZE, 'invalidAccountData')
     require(market.status == ACTIVE, 'invalidStatus')
     w0 = market.w0
     last = market.lastOracleSlot
@@ -66,10 +67,10 @@ op startWindDown(writable: bool):
     require(age > limit, 'oracleNotStale')
     market.w0 = w0 & STATUS_CLEAR | STATUS_SET
 
-op updateOracle(writable: bool, signer1: bool, k0: u64, k1: u64, k2: u64, k3: u64, newP: u64, sign: u8, fE6: u64):
-    marketSpec(writable)
+op updateOracle(writable0: bool, signer1: bool, k0: u64, k1: u64, k2: u64, k3: u64, newP: u64, sign: u8, fE6: u64):
+    marketSpec(writable0)
     require(signer1, 'missingRequiredSignature')
-    require(acct.size == MARKET_SIZE, 'invalidAccountData')
+    require(marketAcct.size == MARKET_SIZE, 'invalidAccountData')
     require(market.status == ACTIVE, 'invalidStatus')
     require(market.w48 == k0 and market.w56 == k1 and market.w64 == k2 and market.w72 == k3, 'unauthorized')
     curS = clock.slot
