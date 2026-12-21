@@ -28,7 +28,7 @@ tot=0;miss=[]
 for m,s in seen.items():
     if not s: miss.append(m); continue
     b=f"{s[0]}/.lake/build/lib/lean/{m.replace('.','/')}"
-    fs=[b+e for e in ('.olean','.olean.private','.olean.server','.ir') if os.path.exists(b+e)]
+    fs=[b+e for e in ('.olean','.olean.private','.olean.server','.ir','.ir.sig') if os.path.exists(b+e)]
     if not fs: miss.append(m+' NO OLEAN')
     for f in fs:
         d=OUT+f.split('/lib/lean',1)[1]; os.makedirs(os.path.dirname(d),exist_ok=True); put(f,d)

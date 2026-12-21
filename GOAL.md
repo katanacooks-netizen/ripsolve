@@ -1,3 +1,21 @@
+# Purpose (owner)
+
+**ripsolve exists to help Sonnet bridge the promise to the code.** The audit surface is the code and the promises.
+Everything between them is found by Sonnet + ripsolve and checked by Lean. Judge every feature by whether it shortens that bridge.
+(Mutation testing of promises is a later extra.)
+
+# Requirements on the Lean result (owner)
+
+1. A promise is an INPUT written in Lean: a short readable `def Foo : Prop` in the style of upstream's Audit files, with named fields
+   (`(Market.readBytes a.data).status = STATUS_ACTIVE`), no masks, word offsets or raw constants. The final generated theorem is exactly
+   `theorem foo : Foo`, with Foo unchanged. A reviewer reads Foo and the definitions it uses, nothing else.
+2. Generated word-level statements are internal lemmas. The bridge from words to named fields is once-only library.
+3. Target for Op 14: upstream's own `StartWindDownPermissionless` and `StartWindDownRejectsFresh`, word for word.
+4. The solver-side promise may stay in the spec language. The Lean proof of `Foo` is the evidence that both agree: an unfaithful
+   translation must fail in Lean, not pass silently.
+5. Promises are about the Lean program. Lean to bytes is certified separately, later. (A checked link from the compiler IR to the
+   bytes is parked on branch `ir-link`.)
+
 # Goal to beat
 
 ## Baseline

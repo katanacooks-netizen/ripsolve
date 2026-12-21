@@ -54,6 +54,8 @@ pub struct Program {
     pub env: Option<usize>,
     pub history: Vec<(String, Hist, String)>, // name, meaning, text of the condition
     pub promises: Vec<(String, String, Id, String)>, // op or "always", name, expr, text
+    pub links: Vec<[String; 5]>, // op, dispatch, tag, module, term: proves the handler refines the dispatch
+    pub leans: Vec<[String; 3]>, // op, name of a Lean `def Foo : Prop`, its module
     pub calls: Vec<(bool, String, String, Id, String)>, // succeeds (else rejects), op, name, condition before, text
     pub flats: Vec<Flat>,
     pub handlers: Vec<(String, String, String)>, // op, Lean handler, Lean module
@@ -185,7 +187,15 @@ impl Program {
             }
         }
         for l in &specs {
-            if let Some((yes, r)) = l.strip_prefix("succeeds ").map(|r| (true, r)).or(l.strip_prefix("rejects ").map(|r| (false, r))) {
+            if let Some(r) = l.strip_prefix("link ") {
+                let w: Vec<&str> = r.splitn(7, ' ').collect();
+                let [op, disp, tag, "from", m, "by", t] = w[..] else { return Err("link OP DISPATCH TAG from MODULE by TERM".into()) };
+                p.links.push([op, disp, tag, m, t].map(String::from));
+            } else if let Some(r) = l.strip_prefix("lean ") {
+                let w: Vec<&str> = r.split_whitespace().collect();
+                let [op, foo, "from", m] = w[..] else { return Err("lean OP PROP from MODULE".into()) };
+                p.leans.push([op, foo, m].map(String::from));
+            } else if let Some((yes, r)) = l.strip_prefix("succeeds ").map(|r| (true, r)).or(l.strip_prefix("rejects ").map(|r| (false, r))) {
                 let (h, e) = r.split_once(':').ok_or("succeeds OP NAME: condition")?;
                 let (op, n) = h.trim().split_once(' ').ok_or("succeeds OP NAME: condition")?;
                 let id = p.spec_expr(e)?;
