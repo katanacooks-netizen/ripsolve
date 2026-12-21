@@ -2,6 +2,7 @@ import OutcomeKit
 import Percolator.Verify.PromiseWindDown
 import LeanSVM.Verify.LinkedCpiAuto
 import LeanSVM.Verify.CpiCommitAuto
+import LeanSVM.Verify.CpiHeader
 /-! # A handler entered through CPI. Written once; it names no op. -/
 namespace Percolator.Core.Audit
 open LeanSVM LeanSVM.Verify LeanSVM.Verify.HandlerContract LeanSVM.Verify.DslEvent LeanSVM.Verify.Query LeanSVM.Verify.VerifiedHandler
@@ -70,7 +71,8 @@ abbrev infoData (mem : UInt64 → UInt8) (a : CpiAccountInfo) : ByteArray := mem
 
 theorem view_acct {i : Nat} (hi : i < accts.length) (res : resolveCpiInfos mem inv = some accts) (nd : (accts.map (cpiInfoKey mem)).Nodup) :
     ((calleeViewChain mem inv).acctOrEmpty (cpiInfoKey mem accts[i])).data = infoData mem accts[i] ∧
-    ((calleeViewChain mem inv).acctOrEmpty (cpiInfoKey mem accts[i])).owner = memReadPubkey mem accts[i].ownerPtr := by
+    ((calleeViewChain mem inv).acctOrEmpty (cpiInfoKey mem accts[i])).owner = memReadPubkey mem accts[i].ownerPtr ∧
+    ((calleeViewChain mem inv).acctOrEmpty (cpiInfoKey mem accts[i])).lamports = memReadU64 mem accts[i].lamportsPtr := by
   have f : accts.find? (fun x => cpiInfoKey mem x == cpiInfoKey mem accts[i]) = some accts[i] := by
     rw [List.find?_eq_some_iff_getElem]
     refine ⟨beq_self_eq_true _, i, hi, rfl, fun j lt => ?_⟩
@@ -102,6 +104,7 @@ theorem HandlerSpec.of_cpi {n : Nat} [NeZero n] {len : UInt64} {α β : Type} {h
       let x := Query.inputs (calleeViewChain mem inv) (calleeViewMetas mem inv) (calleeViewSigners mem inv) (calleeViewIx mem inv) pid (prefixIndex n hl)
       Enabled x inv.slot ∧ cpiMetaAllowsWrite mem inv accts[0] = true ∧ memReadPubkey mem accts[0].ownerPtr = pid ∧
       (x.acct 0).data = infoData mem accts[0] ∧
+      (memReadU64 mem accts[0].lamportsPtr ≠ 0 → CpiHeader.Live t (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) 0) pid accts[0].dataLen.toNat) ∧
       Rel x inv.slot (Market.readBytes (infoData mem accts[0])) (Market.readBytes (infoData (commitCpiCalleeWritable mem inv t) accts[0])) := by
   obtain ⟨B, same⟩ := marshalCpiCalleeStateWith_view marshal
   have hMem : cs.mem = (HandlerContract.canonical B pid).sPre.mem := (congrArg SvmState.mem same :)
@@ -134,7 +137,7 @@ theorem HandlerSpec.of_cpi {n : Nat} [NeZero n] {len : UInt64} {α β : Type} {h
   rw [show h.toUpdateEv.target = 0 from t0] at wr own
   have key : x.key 0 = cpiInfoKey mem accts[0] := by simp [x, Query.inputs, prefixIndex, calleeViewMetas, cpiResolved, res]
   have data : (x.acct 0).data = infoData mem accts[0] := (congrArg (fun k => ((calleeViewChain mem inv).acctOrEmpty k).data) key).trans (view_acct h0 res nd).1
-  have own0 : memReadPubkey mem accts[0].ownerPtr = pid := (view_acct h0 res nd).2.symm.trans ((congrArg (fun k => ((calleeViewChain mem inv).acctOrEmpty k).owner) key).symm.trans own)
+  have own0 : memReadPubkey mem accts[0].ownerPtr = pid := (view_acct h0 res nd).2.1.symm.trans ((congrArg (fun k => ((calleeViewChain mem inv).acctOrEmpty k).owner) key).symm.trans own)
   have wr : metaIsWritable (calleeViewMetas mem inv) (x.key 0) = true := wr
   have wr0 : cpiMetaAllowsWrite mem inv accts[0] = true := by
     rw [key] at wr
@@ -146,14 +149,23 @@ theorem HandlerSpec.of_cpi {n : Nat} [NeZero n] {len : UInt64} {α β : Type} {h
   refine ⟨wr0, own0, data, ?_⟩
   have start (specs : List SerializedAccSpec) : accPtr ACC_MEM_LO specs 0 = ACC_MEM_LO + 8 := by cases specs <;> simp [accPtr, accOffsetNat]
   have e0 := enc 0 (len ▸ h0) (by exact wr) (by have := S.slots.hNonDup (prefixIndex n hl 0) (S.full _ (0 : Fin n).isLt); exact this)
-  have d0 : _ = put (x.acct 0).data fs := (congrArg ChainAcct.data e0).trans (by
+  have e1 := e0.trans (show _ = { x.acct 0 with data := put (x.acct 0).data fs } by
     have m : (h.model x inv.slot).apply (calleeViewChain mem inv).acctOrEmpty = (Contract.words (x.key h.target) fs).apply (calleeViewChain mem inv).acctOrEmpty := by
       change (Query.Update.contract _ (h.toUpdateEv.evalWords x inv.slot)).apply _ = _
       rw [show h.toUpdateEv.evalWords x inv.slot = .ok fs by
         rw [UpdateEv.evalWords, show h.toUpdateEv.eval x inv.slot = .ok (fs, ev) from e]]
       rfl
-    change ((h.model x inv.slot).apply (calleeViewChain mem inv).acctOrEmpty (x.key 0)).data = _
+    change (h.model x inv.slot).apply (calleeViewChain mem inv).acctOrEmpty (x.key 0) = _
     rw [m, t0, apply_words_db, ite_eq_left rfl]; rfl)
+  have d0 : _ = put (x.acct 0).data fs := congrArg ChainAcct.data e1
+  have size0 := (congrArg ByteArray.size d0).trans ((put_size _ _).trans ((congrArg ByteArray.size data).trans (memBytes_size ..)))
+  dsimp only [readChainAcctFromSlot] at size0
+  rw [readByteArray_size] at size0
+  refine ⟨fun lam => ?_, ?_⟩
+  · rw [show accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) 0 = accPtr ACC_MEM_LO (txAccSpecs (calleeViewChain mem inv) (calleeViewMetas mem inv) (calleeViewSigners mem inv)) 0 from
+      (start _).trans (start _).symm]
+    refine ⟨fun z => lam ?_, (congrArg ChainAcct.owner e1).trans own, size0⟩
+    exact ((view_acct h0 res nd).2.2.symm.trans (congrArg (fun k => ((calleeViewChain mem inv).acctOrEmpty k).lamports) key).symm).trans ((congrArg ChainAcct.lamports e1).symm.trans z)
   dsimp only [readChainAcctFromSlot] at d0
   rw [data] at d0 eff
   suffices infoData (commitCpiCalleeWritable mem inv t) accts[0] = put (infoData mem accts[0]) fs by rw [this]; exact eff
