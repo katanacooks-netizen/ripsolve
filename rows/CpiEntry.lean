@@ -69,13 +69,14 @@ theorem keys_nodup (res : resolveCpiInfos mem inv = some accts) (geom : CpiSlots
 abbrev infoData (mem : UInt64 → UInt8) (a : CpiAccountInfo) : ByteArray := memBytes mem a.dataPtr a.dataLen.toNat
 
 theorem view_acct {i : Nat} (hi : i < accts.length) (res : resolveCpiInfos mem inv = some accts) (nd : (accts.map (cpiInfoKey mem)).Nodup) :
-    ((calleeViewChain mem inv).acctOrEmpty (cpiInfoKey mem accts[i])).data = infoData mem accts[i] := by
+    ((calleeViewChain mem inv).acctOrEmpty (cpiInfoKey mem accts[i])).data = infoData mem accts[i] ∧
+    ((calleeViewChain mem inv).acctOrEmpty (cpiInfoKey mem accts[i])).owner = memReadPubkey mem accts[i].ownerPtr := by
   have f : accts.find? (fun x => cpiInfoKey mem x == cpiInfoKey mem accts[i]) = some accts[i] := by
     rw [List.find?_eq_some_iff_getElem]
     refine ⟨beq_self_eq_true _, i, hi, rfl, fun j lt => ?_⟩
     have := List.pairwise_iff_getElem.mp nd j i (by simp; omega) (by simpa) lt
     simpa using this
-  simp only [Chain.acctOrEmpty, calleeViewChain, cpiResolved, res, Option.getD_some, f, Option.map_some]
+  simp only [Chain.acctOrEmpty, calleeViewChain, cpiResolved, res, Option.getD_some, f, Option.map_some, and_self]
 
 theorem by_key (nd : (accts.map (cpiInfoKey mem)).Nodup) {a : CpiAccountInfo} (ha : a ∈ accts) {i : Nat} (hi : i < accts.length)
     (e : cpiInfoKey mem a = cpiInfoKey mem accts[i]) : a = accts[i] := by
@@ -99,7 +100,8 @@ theorem HandlerSpec.of_cpi {n : Nat} [NeZero n] {len : UInt64} {α β : Type} {h
     (pos : 0 < (calleeViewIx mem inv).size) (tag : byteArrayRead (calleeViewIx mem inv) 0 = op) :
     ∃ hl : n ≤ (calleeViewMetas mem inv).length, ∃ h0 : 0 < accts.length,
       let x := Query.inputs (calleeViewChain mem inv) (calleeViewMetas mem inv) (calleeViewSigners mem inv) (calleeViewIx mem inv) pid (prefixIndex n hl)
-      Enabled x inv.slot ∧
+      Enabled x inv.slot ∧ cpiMetaAllowsWrite mem inv accts[0] = true ∧ memReadPubkey mem accts[0].ownerPtr = pid ∧
+      (x.acct 0).data = infoData mem accts[0] ∧
       Rel x inv.slot (Market.readBytes (infoData mem accts[0])) (Market.readBytes (infoData (commitCpiCalleeWritable mem inv t) accts[0])) := by
   obtain ⟨B, same⟩ := marshalCpiCalleeStateWith_view marshal
   have hMem : cs.mem = (HandlerContract.canonical B pid).sPre.mem := (congrArg SvmState.mem same :)
@@ -127,11 +129,12 @@ theorem HandlerSpec.of_cpi {n : Nat} [NeZero n] {len : UInt64} {α β : Type} {h
   have sz : Sized x := fun _ => Nat.lt_of_le_of_lt (Nat.le_add_right _ _) (B.2.1 _ (List.getElem_mem _))
   refine ⟨(spec.enabled x inv.slot sz pos).mpr ⟨fs, ev, e⟩, ?_⟩
   have eff := spec.effect x inv.slot fs ev sz e
-  obtain ⟨wr, _, _⟩ := safe x inv.slot fs ev e
+  obtain ⟨wr, own, _⟩ := safe x inv.slot fs ev e
   rw [t0] at eff
-  rw [show h.toUpdateEv.target = 0 from t0] at wr
+  rw [show h.toUpdateEv.target = 0 from t0] at wr own
   have key : x.key 0 = cpiInfoKey mem accts[0] := by simp [x, Query.inputs, prefixIndex, calleeViewMetas, cpiResolved, res]
-  have data : (x.acct 0).data = infoData mem accts[0] := (congrArg (fun k => ((calleeViewChain mem inv).acctOrEmpty k).data) key).trans (view_acct h0 res nd)
+  have data : (x.acct 0).data = infoData mem accts[0] := (congrArg (fun k => ((calleeViewChain mem inv).acctOrEmpty k).data) key).trans (view_acct h0 res nd).1
+  have own0 : memReadPubkey mem accts[0].ownerPtr = pid := (view_acct h0 res nd).2.symm.trans ((congrArg (fun k => ((calleeViewChain mem inv).acctOrEmpty k).owner) key).symm.trans own)
   have wr : metaIsWritable (calleeViewMetas mem inv) (x.key 0) = true := wr
   have wr0 : cpiMetaAllowsWrite mem inv accts[0] = true := by
     rw [key] at wr
@@ -140,6 +143,7 @@ theorem HandlerSpec.of_cpi {n : Nat} [NeZero n] {len : UInt64} {α β : Type} {h
     obtain ⟨a, ha, rfl⟩ := hm
     simp only [Bool.and_eq_true, beq_iff_eq] at q
     exact by_key nd ha h0 q.1 ▸ q.2
+  refine ⟨wr0, own0, data, ?_⟩
   have start (specs : List SerializedAccSpec) : accPtr ACC_MEM_LO specs 0 = ACC_MEM_LO + 8 := by cases specs <;> simp [accPtr, accOffsetNat]
   have e0 := enc 0 (len ▸ h0) (by exact wr) (by have := S.slots.hNonDup (prefixIndex n hl 0) (S.full _ (0 : Fin n).isLt); exact this)
   have d0 : _ = put (x.acct 0).data fs := (congrArg ChainAcct.data e0).trans (by

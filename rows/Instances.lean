@@ -90,24 +90,34 @@ theorem updateOracle_spec : HandlerSpec updateOracleHandler (fun x slot => let p
     obtain ⟨en, kL, kS, prem, k, rfl, rfl, _⟩ := (updateOracle_eval x slot sz fs ev).mp e
     simp
 
-/-- `dispatch` runs that handler, on the accounts as listed. -/
+/-- `dispatch` runs that handler, on the accounts as listed, from any state with the transaction's memory. -/
 theorem updateOracle_runs {c : Chain} {ms : List TxAccMeta} {sg : List Pubkey} {ix : ByteArray} {pid : Pubkey}
-    (S : StrictInput.Prefix 2 c ms sg ix pid) (hl : 2 ≤ ms.length) : route IxOp.updateOracle ACC_MEM_LO S.slots.sPre =
-      updateOracleHandler.toUpdateEv.run Core.Kernels.getClockSlot (Query.slotCursor S.slots (prefixIndex 2 hl)) S.slots.sPre := by
-  have u := (fwd_unpack2 S.slots PErr.aliasedAccounts hl fun j => S.full j).run
+    (S : StrictInput.Prefix 2 c ms sg ix pid) (hl : 2 ≤ ms.length) {st : SvmState} (hMem : st.mem = S.slots.sPre.mem) :
+    route IxOp.updateOracle ACC_MEM_LO st =
+      updateOracleHandler.toUpdateEv.run Core.Kernels.getClockSlot (Query.slotCursor S.slots (prefixIndex 2 hl)) st := by
+  have nd (j : Fin ms.length) (h : j.val < 2) : AccountView.requireNonDup (S.slots.slotPtr j) PErr.aliasedAccounts st = .ok () st :=
+    (AccountView.requireNonDup_ok_iff ..).mpr ⟨(congrFun hMem _).trans (S.slots.slot_info (S.full j h)).2.2.1, rfl⟩
+  have u : Input.parseStrict2 ACC_MEM_LO PErr.aliasedAccounts st =
+      .ok (S.slots.slotPtr 0, S.slots.slotPtr 1, TxBuilderAuto.ixSlice S.slots, S.slots.progIdPtr) st := by
+    have p := (Verify.validSerializedInput_of_mem_eq hMem S.slots.validInput).parse2_valid ((txAccSpecs_length c ms sg).symm ▸ hl)
+    exact (bind_ok p).trans ((bind_ok (nd ⟨0, by omega⟩ (Nat.zero_lt_two))).trans ((bind_ok (nd ⟨1, by omega⟩ (Nat.one_lt_two))).trans rfl))
   have cur : (⟨slot2 (S.slots.slotPtr 0) (S.slots.slotPtr 1), (Query.slotCursor S.slots (prefixIndex 2 hl)).ix, S.slots.progIdPtr⟩ : Query.Cursor (Fin 2)) =
       Query.slotCursor S.slots (prefixIndex 2 hl) := by
     refine congrArg (Query.Cursor.mk · _ _) (funext fun i => ?_)
     match i with
     | 0 => rfl
     | 1 => rfl
-  exact (bind_ok u).trans (congrArg (updateOracleHandler.toUpdateEv.run Core.Kernels.getClockSlot · S.slots.sPre) cur)
+  exact (bind_ok u).trans (congrArg (updateOracleHandler.toUpdateEv.run Core.Kernels.getClockSlot · st) cur)
+
+theorem updateOracle_rejects {c : Chain} {ms : List TxAccMeta} {sg : List Pubkey} {s : SvmState} {ln : UInt64}
+    (hv : ValidSerializedInput s ACC_MEM_LO (txAccSpecs c ms sg) ln) (bad : ms.length < 2 ∨ StrictInput.Aliased 2 ms) :
+    ∃ e, route IxOp.updateOracle ACC_MEM_LO s = .err e s :=
+  (parseStrict2_reject PErr.aliasedAccounts hv bad).imp fun _ h => StrictInput.bind_error h
 
 /-- **Op 4, exactly.** -/
 theorem updateOracleOutcome : UpdateOracleOutcome :=
   OpOutcome.of_handler updateOracle_spec Percolator.Verify.AbstractSimpleSpecs.updateOracle_safe Percolator.Verify.AbstractSimpleSpecs.updateOracle_bounded rfl
-    (fun _ _ e => by rw [e.1.2.2.1]; decide) updateOracle_runs
-    fun hv bad => (parseStrict2_reject PErr.aliasedAccounts hv bad).imp fun _ h => StrictInput.bind_error h
+    (fun _ _ e => by rw [e.1.2.2.1]; decide) (fun S hl => updateOracle_runs S hl rfl) updateOracle_rejects
 
 /-! ## Op 14 -/
 /-- Word 0 with the status byte replaced, read back by name. -/
