@@ -73,9 +73,9 @@ theorem landed_other {c : Chain} {ms : List TxAccMeta} {key k : Pubkey} {fs : Co
 /-! ### Named fields -/
 
 theorem word_keep {d : ByteArray} {fs : Contract.Words} (n : Nat) {p : Nat} (hn : n ≤ d.size)
-    (h : ((p % 8 == 0 && decide (p + 8 ≤ n)) && (fs.map (·.1.toNat)).all fun o => o % 8 == 0 && decide (o + 8 ≤ n) && o != p) = true) :
+    (h : ((p % 8 == 0 && Nat.ble (p + 8) n) && (fs.map (·.1.toNat)).all fun o => o % 8 == 0 && Nat.ble (o + 8) n && o != p) = true) :
     byteArrayReadU64 (put d fs) p = byteArrayReadU64 d p := by
-  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true, List.mem_map, forall_exists_index,
+  simp only [Nat.ble_eq, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, List.mem_map, forall_exists_index,
     and_imp, forall_apply_eq_imp_iff₂, bne_iff_ne] at h
   obtain ⟨⟨h8, hp⟩, hf⟩ := h
   rw [word_put ⟨h8, by omega⟩ fs (fun f m => ⟨(hf f m).1.1, by have := (hf f m).1.2; omega⟩)]
@@ -87,15 +87,15 @@ theorem word_keep {d : ByteArray} {fs : Contract.Words} (n : Nat) {p : Nat} (hn 
     exact ih fun g m => hf g (List.mem_cons_of_mem _ m)
 
 theorem pubkey_keep {d : ByteArray} {fs : Contract.Words} (n : Nat) {p : Nat} (hn : n ≤ d.size)
-    (h : ((p % 8 == 0 && decide (p + 32 ≤ n)) && (fs.map (·.1.toNat)).all fun o =>
-      o % 8 == 0 && decide (o + 8 ≤ n) && (decide (o + 8 ≤ p) || decide (p + 32 ≤ o))) = true) :
+    (h : ((p % 8 == 0 && Nat.ble (p + 32) n) && (fs.map (·.1.toNat)).all fun o =>
+      o % 8 == 0 && Nat.ble (o + 8) n && (Nat.ble (o + 8) p || Nat.ble (p + 32) o)) = true) :
     byteArrayReadPubkey (put d fs) p = byteArrayReadPubkey d p := by
-  simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true, List.mem_map,
+  simp only [Nat.ble_eq, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, List.all_eq_true, List.mem_map,
     forall_exists_index, and_imp, forall_apply_eq_imp_iff₂] at h
   obtain ⟨⟨h8, hp⟩, hf⟩ := h
   have w (i : Nat) (hi : i % 8 = 0 ∧ i + 8 ≤ 32) : byteArrayReadU64 (put d fs) (p + i) = byteArrayReadU64 d (p + i) := by
     refine word_keep n hn ?_
-    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true, List.mem_map, forall_exists_index,
+    simp only [Nat.ble_eq, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, List.mem_map, forall_exists_index,
       and_imp, forall_apply_eq_imp_iff₂, bne_iff_ne]
     exact ⟨⟨by omega, by omega⟩, fun f m => ⟨(hf f m).1, by have := (hf f m).2; omega⟩⟩
   have w0 := w 0 (by omega)
@@ -105,10 +105,10 @@ theorem pubkey_keep {d : ByteArray} {fs : Contract.Words} (n : Nat) {p : Nat} (h
 
 /-- One byte of the new data, read off the new value of its word. -/
 theorem byte_put {d : ByteArray} {fs : Contract.Words} (n : Nat) {o : Nat} (hn : n ≤ d.size)
-    (h : (decide (o - o % 8 + 8 ≤ n) && (fs.map (·.1.toNat)).all fun q => q % 8 == 0 && decide (q + 8 ≤ n)) = true)
+    (h : (Nat.ble (o - o % 8 + 8) n && (fs.map (·.1.toNat)).all fun q => q % 8 == 0 && Nat.ble (q + 8) n) = true)
     {b : UInt8} (e : (look (o - o % 8) fs (byteArrayReadU64 d (o - o % 8)) >>> UInt64.ofNat (8 * (o % 8))) &&& 255 = b.toUInt64) :
     byteArrayRead (put d fs) o = b := by
-  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true, List.mem_map, forall_exists_index,
+  simp only [Nat.ble_eq, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, List.mem_map, forall_exists_index,
     and_imp, forall_apply_eq_imp_iff₂] at h
   have ho : o = (o - o % 8) + o % 8 := by omega
   rw [ho, byte_iff _ _ _ (by omega), word_put ⟨by omega, by omega⟩ fs (fun f m => ⟨(h.2 f m).1, by have := (h.2 f m).2; omega⟩)]
@@ -229,5 +229,51 @@ macro "promise" "[" xs:Lean.Parser.Tactic.simpLemma,* "]" t:ident n:term : tacti
      try dsimp only at *
      use_accounts
    all_goals settle [$xs,*, World.word, World.size] ok q r $n))
+
+/-! ### A whole record after `put` -/
+
+theorem byte_put_outside {fs : Contract.Words} (i : Nat) : ∀ {d : ByteArray}, (∀ f ∈ fs, i < f.1.toNat ∨ f.1.toNat + 8 ≤ i) →
+    byteArrayRead (put d fs) i = byteArrayRead d i := by
+  induction fs with
+  | nil => intros; rfl
+  | cons f r ih =>
+    intro d h
+    rw [put, ih fun g hg => h g (List.mem_cons_of_mem _ hg)]
+    have := h f List.mem_cons_self
+    have hl : (u64ToLeBytes f.2).length = 8 := rfl
+    by_cases hj : i < d.size
+    · rw [patch_byte hj]
+      rcases this with a | b
+      · rw [ite_eq_right (by omega)]; simp [byteArrayRead, hj]
+      · rw [ite_eq_left (by omega), List.getElem?_eq_none (by omega)]; simp [byteArrayRead, hj]
+    · simp [byteArrayRead, patch_size, hj]
+
+theorem byte_keep {d : ByteArray} {fs : Contract.Words} {i : Nat}
+    (h : ((fs.map (·.1.toNat)).all fun o => Nat.ble (i + 1) o || Nat.ble (o + 8) i) = true) :
+    byteArrayRead (put d fs) i = byteArrayRead d i :=
+  byte_put_outside i fun f hf => by
+    have := List.all_eq_true.mp h _ (List.mem_map_of_mem hf)
+    simpa only [Bool.or_eq_true, Nat.ble_eq, Nat.succ_le_iff] using this
+
+/-- A written word reads back as the value last written to it. -/
+theorem word_new {d : ByteArray} {fs : Contract.Words} (n : Nat) {p : Nat} {v : UInt64} (hn : n ≤ d.size)
+    (h : ((p % 8 == 0 && Nat.ble (p + 8) n) && (fs.map (·.1.toNat)).all fun o => o % 8 == 0 && Nat.ble (o + 8) n) = true)
+    (e : look p fs (byteArrayReadU64 d p) = v) : byteArrayReadU64 (put d fs) p = v := by
+  simp only [Nat.ble_eq, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, List.mem_map, forall_exists_index, and_imp,
+    forall_apply_eq_imp_iff₂] at h
+  exact (word_put ⟨h.1.1, by omega⟩ fs fun f m => ⟨(h.2 f m).1, by have := (h.2 f m).2; omega⟩).trans e
+
+/-- A record read from bytes after `put`, compared field by field with the record before. `h : size ≤ d.size`. -/
+macro "record_put" n:term ", " h:term : tactic => `(tactic|
+  (expand_names
+   simp only [UInt64.reduceToNat]
+   refine_ands
+   all_goals first
+     | ((with_reducible refine word_keep $n $h ?_) <;> (try simp only [List.map, UInt64.reduceToNat]) <;> exact rfl)
+     | ((with_reducible refine word_new $n $h ?_ ?_) <;> (try simp only [List.map, UInt64.reduceToNat]) <;> exact rfl)
+     | ((with_reducible refine pubkey_keep $n $h ?_) <;> (try simp only [List.map, UInt64.reduceToNat]) <;> exact rfl)
+     | ((with_reducible refine byte_keep ?_) <;> (try simp only [List.map, UInt64.reduceToNat]) <;> exact rfl)
+     | ((with_reducible refine u16_same (byte_keep ?_) (byte_keep ?_)) <;> (try simp only [List.map, UInt64.reduceToNat]) <;> exact rfl)
+     | ((with_reducible refine u32_same (byte_keep ?_) (byte_keep ?_) (byte_keep ?_) (byte_keep ?_)) <;> (try simp only [List.map, UInt64.reduceToNat]) <;> exact rfl)))
 
 end Ripsolve
