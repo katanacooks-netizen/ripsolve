@@ -71,7 +71,8 @@ impl Exec {
             Ty::Key => if r.below(2) == 0 { r.below(4) as u64 } else { col[r.below(col.len())] % 64 },
             Ty::U8 => [0, 0, 1, 2, r.below(256) as u64][r.below(5)],
             Ty::Nat => [0, 0, 1, r.below(5000) as u64][r.below(4)],
-            _ => match r.below(8) {
+            _ => match r.below(9) {
+                8 => col[r.below(col.len())] ^ (1 << r.below(64)),
                 0 | 1 => col[r.below(col.len())], 2 => col[r.below(col.len())].wrapping_add(1), 3 => col[r.below(col.len())].saturating_sub(1),
                 4 => col[r.below(col.len())].saturating_add(col[r.below(col.len())]).saturating_add(r.below(3) as u64),
                 5 => self.nums[r.below(self.nums.len())], 6 => r.below(5000) as u64, _ => r.next() >> r.below(64),
@@ -195,18 +196,29 @@ impl Reach {
     }
 
     /// Evaluate a state predicate over all states (both views of a two-account state). -> first violating state, shallowest.
+    /// Most candidates die on the first few states, so the rest of the pool only sees the survivors.
     pub fn violates_state(&self, p: &Program, g: &Goals, es: &[Id]) -> Vec<Option<usize>> {
+        let cut = 1024.min(self.len());
+        let mut r = self.violates_in(p, g, es, 0, cut);
+        let left: Vec<usize> = (0..es.len()).filter(|i| r[*i].is_none()).collect();
+        if cut < self.len() && !left.is_empty() {
+            let v = self.violates_in(p, g, &left.iter().map(|i| es[*i]).collect::<Vec<_>>(), cut, self.len());
+            for (i, x) in left.into_iter().zip(v) { r[i] = x }
+        }
+        r
+    }
+    fn violates_in(&self, p: &Program, g: &Goals, es: &[Id], lo: usize, hi: usize) -> Vec<Option<usize>> {
         let c = Exec::new(p, &g.ctx[g.stat], &[]);
         let (x, r) = c.with(es);
         let mut f = x.file();
         let mut best: Vec<Option<usize>> = vec![None; es.len()];
-        for st in (0..self.len()).step_by(LANES) {
+        for st in (lo..hi).step_by(LANES) {
             for second in [false, true] {
                 if second && p.many.is_none() { continue; }
-                for k in 0..self.vars.len() { let s = if second { self.swap[k] } else { k }; for j in 0..LANES { f[x.base[k].0 as usize][j] = self.st[s][(st + j).min(self.len() - 1)] as i128 } }
+                for k in 0..self.vars.len() { let s = if second { self.swap[k] } else { k }; for j in 0..LANES { f[x.base[k].0 as usize][j] = self.st[s][(st + j).min(hi - 1)] as i128 } }
                 run(&x.code, &mut f, x.bv);
                 for (k, r) in r.iter().enumerate() { for j in 0..LANES { if f[*r as usize][j] == 0 {
-                    let i = (st + j).min(self.len() - 1);
+                    let i = (st + j).min(hi - 1);
                     if best[k].is_none_or(|b| self.from[i].depth < self.from[b].depth) { best[k] = Some(i) }
                 } } }
             }
