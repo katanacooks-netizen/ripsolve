@@ -12,11 +12,11 @@ open Percolator Percolator.Core Percolator.Core.Impl Percolator.Audit Ripsolve P
 /-- The accounts are no larger than a 64-bit length can say. -/
 def Sized {n : Nat} (x : Query.Inputs (Fin n)) : Prop := ∀ i, (x.acct i).data.size < 2 ^ 64
 
-/-- What handler `h` does on ANY inputs, however the program was entered: it succeeds exactly when `Enabled` holds,
+/-- What handler `h` does on ANY inputs with an op byte, however the program was entered: it succeeds exactly when `Enabled` holds,
 then the target's bytes change by `Rel`, and only the words at `offs` are written. -/
 structure HandlerSpec {n : Nat} {len : UInt64} {α β : Type} (h : VerifiedHandlerEv (Fin n) len α β)
     (Enabled : Query.Inputs (Fin n) → UInt64 → Prop) (Rel : Query.Inputs (Fin n) → UInt64 → Market → Market → Prop) (offs : List UInt64) : Prop where
-  enabled : ∀ x slot, Sized x → (Enabled x slot ↔ ∃ fs ev, h.toUpdateEv.eval x slot = .ok (fs, ev))
+  enabled : ∀ x slot, Sized x → 0 < x.ix.size → (Enabled x slot ↔ ∃ fs ev, h.toUpdateEv.eval x slot = .ok (fs, ev))
   effect : ∀ x slot fs ev, Sized x → h.toUpdateEv.eval x slot = .ok (fs, ev) →
     Rel x slot (Market.readBytes (x.acct h.target).data) (Market.readBytes (put (x.acct h.target).data fs))
   words : ∀ x slot fs ev, Sized x → h.toUpdateEv.eval x slot = .ok (fs, ev) → ∀ f ∈ fs, f.1 ∈ offs
@@ -95,10 +95,10 @@ theorem OpOutcome.of_handler {n : Nat} [NeZero n] {len : UInt64} {α β : Type} 
       congrArg (fun i => ms[(prefixIndex n hl i).val].key) t0
     have t0' : h.toUpdateEv.target = 0 := t0
     rcases o with ⟨ok, fs, ev, e, land⟩ | ⟨no, none, same⟩
-    · refine ⟨iff_of_true ok ((spec.enabled x c.slot sz).mpr ⟨fs, ev, e⟩), fun _ live => ?_⟩
+    · refine ⟨iff_of_true ok ((spec.enabled x c.slot sz pos).mpr ⟨fs, ev, e⟩), fun _ live => ?_⟩
       have eff := spec.effect x c.slot fs ev sz e
       obtain ⟨wr, _, _⟩ := safe x c.slot fs ev e
-      have big := size x c.slot ((spec.enabled x c.slot sz).mpr ⟨fs, ev, e⟩)
+      have big := size x c.slot ((spec.enabled x c.slot sz pos).mpr ⟨fs, ev, e⟩)
       rw [t0] at eff
       rw [t0'] at wr
       rw [hk] at land
@@ -123,7 +123,7 @@ theorem OpOutcome.of_handler {n : Nat} [NeZero n] {len : UInt64} {α β : Type} 
           exact spec.words x c.slot fs ev sz e f hf
         · rw [Chain.acctOrEmpty, Chain.acctOrEmpty, (land k).trans (landed_else live hk)]
     · refine ⟨iff_of_false (by simpa using no) fun en => ?_, fun ok => absurd (no.symm.trans ok) (by decide)⟩
-      obtain ⟨fs, ev, e⟩ := (spec.enabled x c.slot sz).mp en
+      obtain ⟨fs, ev, e⟩ := (spec.enabled x c.slot sz pos).mp en
       exact none fs ev e
   · intro c pid ms sg ix B pos tag
     have rolls : coreOk c pid ms sg ix = false → (runCore c pid ms sg ix).accts = c.accts := by

@@ -1,6 +1,6 @@
 import OutcomeKit
 import OracleCompute
-import Percolator.Core.Proofs.Core
+import Percolator.Verify.PromiseWindDown
 /-! # `OpOutcome` of Op 4 and Op 14, and the two old rows -/
 namespace Percolator.Core.Audit
 open LeanSVM LeanSVM.Verify LeanSVM.Verify.HandlerContract LeanSVM.Verify.DslEvent LeanSVM.Verify.Query LeanSVM.Verify.VerifiedHandler
@@ -75,7 +75,7 @@ theorem updateOracle_spec : HandlerSpec updateOracleHandler (fun x slot => let p
       ActiveMarket x ∧ x.signer 1 = true ∧ pre.oracleAuth = x.key 1 ∧ 18 ≤ x.ix.size ∧ OracleRulesHold slot x.ix pre ∧ OracleFits slot x.ix pre)
     (fun x slot => OracleEffect slot x.ix)
     [Market.kLongOff, Market.kShortOff, Market.premiumEwmaOff, Market.markPriceOff, Market.lastOracleSlotOff] where
-  enabled x slot sz := by
+  enabled x slot sz _ := by
     simp only [updateOracle_eval x slot sz]
     constructor
     · intro e
@@ -89,4 +89,68 @@ theorem updateOracle_spec : HandlerSpec updateOracleHandler (fun x slot => let p
   words x slot fs ev sz e := by
     obtain ⟨en, kL, kS, prem, k, rfl, rfl, _⟩ := (updateOracle_eval x slot sz fs ev).mp e
     simp
+
+/-- `dispatch` runs that handler, on the accounts as listed. -/
+theorem updateOracle_runs {c : Chain} {ms : List TxAccMeta} {sg : List Pubkey} {ix : ByteArray} {pid : Pubkey}
+    (S : StrictInput.Prefix 2 c ms sg ix pid) (hl : 2 ≤ ms.length) : route IxOp.updateOracle ACC_MEM_LO S.slots.sPre =
+      updateOracleHandler.toUpdateEv.run Core.Kernels.getClockSlot (Query.slotCursor S.slots (prefixIndex 2 hl)) S.slots.sPre := by
+  have u := (fwd_unpack2 S.slots PErr.aliasedAccounts hl fun j => S.full j).run
+  have cur : (⟨slot2 (S.slots.slotPtr 0) (S.slots.slotPtr 1), (Query.slotCursor S.slots (prefixIndex 2 hl)).ix, S.slots.progIdPtr⟩ : Query.Cursor (Fin 2)) =
+      Query.slotCursor S.slots (prefixIndex 2 hl) := by
+    refine congrArg (Query.Cursor.mk · _ _) (funext fun i => ?_)
+    match i with
+    | 0 => rfl
+    | 1 => rfl
+  exact (bind_ok u).trans (congrArg (updateOracleHandler.toUpdateEv.run Core.Kernels.getClockSlot · S.slots.sPre) cur)
+
+/-- **Op 4, exactly.** -/
+theorem updateOracleOutcome : UpdateOracleOutcome :=
+  OpOutcome.of_handler updateOracle_spec Percolator.Verify.AbstractSimpleSpecs.updateOracle_safe Percolator.Verify.AbstractSimpleSpecs.updateOracle_bounded rfl
+    (fun _ _ e => by rw [e.1.2.2.1]; decide) updateOracle_runs
+    fun hv bad => (parseStrict2_reject PErr.aliasedAccounts hv bad).imp fun _ h => StrictInput.bind_error h
+
+/-! ## Op 14 -/
+/-- Word 0 with the status byte replaced, read back by name. -/
+theorem windDown_put {d : ByteArray} (sz : d.size = 464) :
+    Market.readBytes (put d [(Market.magicOff, (byteArrayReadU64 d 0 &&& ~~~((0xFF : UInt64) <<< (Market.statusOff * 8))) |||
+      (STATUS_WINDDOWN.toUInt64 <<< (Market.statusOff * 8)))]) = { Market.readBytes d with status := STATUS_WINDDOWN } := by
+  have h : 464 ≤ d.size := Nat.le_of_eq sz.symm
+  rw [show ∀ w : UInt64, (w &&& ~~~((0xFF : UInt64) <<< (Market.statusOff * 8))) ||| (STATUS_WINDDOWN.toUInt64 <<< (Market.statusOff * 8)) =
+    (w &&& 18446742978492891135) ||| 4294967296 from fun _ => rfl]
+  simp only [Market.readBytes, Market.mk.injEq]
+  expand_names
+  simp only [UInt64.reduceToNat]
+  named_fields 464, h
+
+theorem startWindDown_spec : HandlerSpec startWindDownHandler (fun x slot => let pre := Market.readBytes (x.acct 0).data
+      ActiveMarket x ∧ pre.lastOracleSlot.toNat + pre.maxStaleness.toNat < slot.toNat)
+    (fun _ _ pre post => post = { pre with status := STATUS_WINDDOWN }) [0] where
+  enabled x slot sz tag := by
+    simp only [Verify.WindDown.allowed, size_is (sz 0), ActiveMarket]
+    constructor
+    · exact fun ⟨⟨w, o, s, m, a⟩, stale⟩ => ⟨_, _, tag, w, o, s, m, a, stale, rfl, rfl⟩
+    · exact fun ⟨_, _, _, w, o, s, m, a, stale, _⟩ => ⟨⟨w, o, s, m, a⟩, stale⟩
+  effect x slot fs ev sz e := by
+    obtain ⟨_, _, _, s, _, _, _, rfl, _⟩ := (Verify.WindDown.allowed x slot fs ev).mp e
+    exact windDown_put ((size_is (sz 0) _).mp s)
+  words x slot fs ev sz e := by
+    obtain ⟨_, _, _, _, _, _, _, rfl, _⟩ := (Verify.WindDown.allowed x slot fs ev).mp e
+    simp [Market.magicOff]
+
+theorem startWindDown_runs {c : Chain} {ms : List TxAccMeta} {sg : List Pubkey} {ix : ByteArray} {pid : Pubkey}
+    (S : StrictInput.Prefix 1 c ms sg ix pid) (hl : 1 ≤ ms.length) : route IxOp.startWindDown ACC_MEM_LO S.slots.sPre =
+      startWindDownHandler.toUpdateEv.run Core.Kernels.getClockSlot (Query.slotCursor S.slots (prefixIndex 1 hl)) S.slots.sPre :=
+  (congrFun (verifiedBody_eq _ _ : SimpleOps.handleStartWindDown ACC_MEM_LO = startWindDownHandler.entry Core.Kernels.getClockSlot PErr.aliasedAccounts ACC_MEM_LO) _).trans
+    (bind_ok (parsePrefixStrict_valid_mem 1 PErr.aliasedAccounts S.slots hl (fun j => S.full _ j.isLt) rfl))
+
+/-- **Op 14, exactly.** The second use of `OpOutcome.of_handler`. -/
+theorem startWindDownOutcome : StartWindDownOutcome :=
+  OpOutcome.of_handler startWindDown_spec Verify.WindDown.layout Verify.WindDown.bounded rfl
+    (fun _ _ e => by rw [e.1.2.2.1]; decide) startWindDown_runs
+    fun hv bad => (parsePrefixStrict_reject (by decide) PErr.aliasedAccounts hv bad).imp fun _ h =>
+      (congrFun (verifiedBody_eq _ _ : SimpleOps.handleStartWindDown ACC_MEM_LO = startWindDownHandler.entry Core.Kernels.getClockSlot PErr.aliasedAccounts ACC_MEM_LO) _).trans
+        (StrictInput.bind_error h)
 end Percolator.Core.Audit
+#print axioms Percolator.Core.Audit.startWindDownOutcome
+#print axioms Percolator.Core.Audit.updateOracle_spec
+#print axioms Percolator.Core.Audit.updateOracleOutcome
