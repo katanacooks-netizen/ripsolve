@@ -51,18 +51,14 @@ theorem withdraw_step {b p w q : Nat} {s : Queue} (h : b ≤ s.shares ∧ p ≤ 
   · keep g2; closer
   · keep g6; closer
   · keep g3 q_s1_s4 r_s5_s2 l_x1; closer
-theorem payout_mono {b x y s t cap : Nat} (hb : 0 < b) (hs : b ≤ s) (ht : b ≤ t) (r : x * t ≤ y * s) :
+theorem payout_mono {b x y s t cap : Nat} (ht : 0 < t) (r : x * t ≤ y * s) :
     min (insWithdrawPayoutNat b x s) cap ≤ min (insWithdrawPayoutNat b y t) cap := by
   flatten
-  have z_s1 := Ripsolve.Flat.mul_zero_or ds1
   have z_s5 := Ripsolve.Flat.div_zero_of ds5
-  have m_s5 := Ripsolve.Flat.div_le ds5
-  have z_s6 := Ripsolve.Flat.div_zero_of ds6
-  have q_s2_s1 := Ripsolve.Flat.mul_mono' ds2 ds1
   have p_s5_s6_s1_s4 := Ripsolve.Flat.share_ratio ds2 ds5 ds3 ds6 ds1 ds4
   have l_x1 : x1 = s5 := by keep dx1 z_s5; closer
-  have l_x2 : x2 = s6 := by keep dx2 z_s6; closer
-  · keep g3 g4 ds7 ds8 z_s1 m_s5 q_s2_s1 p_s5_s6_s1_s4 l_x1 l_x2; closer
+  have l_x2 : x2 = s6 := by keep g1 dx2; closer
+  · keep g1 g2 ds7 ds8 p_s5_s6_s1_s4 l_x1 l_x2; closer
 
 theorem kept_step {b p : Nat} {o s t : Queue} (hb : 0 < b) (h : Kept b p o s) (k : OtherStep b p s t) : Kept b p o t := by
   have hs : 0 < s.shares := Nat.lt_of_lt_of_le hb h.1
@@ -77,5 +73,5 @@ theorem protected_payout_never_shrinks {b p cap : Nat} {x y : Queue} (hb : 0 < b
     (hs : b ≤ x.shares) (hp : p ≤ x.pending) (hq : x.pending ≤ x.shares) :
     min (insWithdrawPayoutNat b x.cash x.shares) cap ≤ min (insWithdrawPayoutNat b y.cash y.shares) cap :=
   have k := run.keep (Kept b p x) (fun _ _ => kept_step hb) ⟨hs, hp, hq, Nat.le_refl _⟩
-  payout_mono hb hs k.1 k.2.2.2
+  payout_mono (Nat.lt_of_lt_of_le hb k.1) k.2.2.2
 end Percolator.Verify.InsPoolRuns

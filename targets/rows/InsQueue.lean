@@ -28,7 +28,7 @@ theorem deposit_step {b p amt : Nat} {s : Queue} (hb : 0 < b) (h : b ≤ s.share
 theorem withdraw_step {b p w q : Nat} {s : Queue} (h : b ≤ s.shares ∧ p ≤ s.pending ∧ s.pending ≤ s.shares)
     (burn : w + b ≤ s.shares) (pend : w + p ≤ s.pending) (pay : q ≤ insWithdrawPayoutNat w s.cash s.shares) :
     (b ≤ s.shares - w ∧ p ≤ s.pending - w ∧ s.pending - w ≤ s.shares - w) ∧ s.cash * (s.shares - w) ≤ (s.cash - q) * s.shares := by ripsolve
-theorem payout_mono {b x y s t cap : Nat} (hb : 0 < b) (hs : b ≤ s) (ht : b ≤ t) (r : x * t ≤ y * s) :
+theorem payout_mono {b x y s t cap : Nat} (ht : 0 < t) (r : x * t ≤ y * s) :
     min (insWithdrawPayoutNat b x s) cap ≤ min (insWithdrawPayoutNat b y t) cap := by ripsolve
 
 theorem kept_step {b p : Nat} {o s t : Queue} (hb : 0 < b) (h : Kept b p o s) (k : OtherStep b p s t) : Kept b p o t := by
@@ -44,5 +44,5 @@ theorem protected_payout_never_shrinks {b p cap : Nat} {x y : Queue} (hb : 0 < b
     (hs : b ≤ x.shares) (hp : p ≤ x.pending) (hq : x.pending ≤ x.shares) :
     min (insWithdrawPayoutNat b x.cash x.shares) cap ≤ min (insWithdrawPayoutNat b y.cash y.shares) cap :=
   have k := run.keep (Kept b p x) (fun _ _ => kept_step hb) ⟨hs, hp, hq, Nat.le_refl _⟩
-  payout_mono hb hs k.1 k.2.2.2
+  payout_mono (Nat.lt_of_lt_of_le hb k.1) k.2.2.2
 end Percolator.Verify.InsPoolRuns

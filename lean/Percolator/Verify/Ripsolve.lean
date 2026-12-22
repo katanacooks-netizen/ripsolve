@@ -68,9 +68,10 @@ theorem has_mulDiv (a b d : UInt64) : Has (Scalar.mulDiv a b d) (d ≠ 0 ∧ a.t
 theorem has_mulDivCeil (a b d : UInt64) : Has (mulDivCeil a b d) (d ≠ 0 ∧ (a.toNat * b.toNat + d.toNat - 1) / d.toNat < 2 ^ 64)
     (.ofNat ((a.toNat * b.toNat + d.toNat - 1) / d.toNat)) := fun _ => ok_mulDivCeil a b d
 /-- Find the conditions and the value of a computation. -/
-macro "has_rule" : tactic => `(tactic| repeat (first
+macro "has_one" : tactic => `(tactic| first
   | exact has_pure _ | exact has_pure' _ | exact has_require _ _ | exact has_add _ _ | exact has_sub _ _ | exact has_mul _ _ _
-  | exact has_mulDiv _ _ _ | exact has_mulDivCeil _ _ _ | apply has_bind | apply has_cond_unit | apply has_cond))
+  | exact has_mulDiv _ _ _ | exact has_mulDivCeil _ _ _ | apply has_bind | apply has_cond_unit | apply has_cond)
+macro "has_rule" : tactic => `(tactic| repeat (first | with_reducible has_one | has_one))
 end Ripsolve
 
 namespace Ripsolve.Flat
@@ -130,12 +131,13 @@ theorem share_loss {a b d p x : Nat} (h : a * b = p) (k : p / d = x) : a ≤ d �
 theorem mul_mono {a b c d x y : Nat} (h : a * b = x) (k : c * d = y) : a ≤ c ∧ b ≤ d → x ≤ y := fun ⟨p, q⟩ => h ▸ k ▸ Nat.mul_le_mul p q
 theorem mul_mono' {a b c d x y : Nat} (h : a * b = x) (k : c * d = y) : a ≤ d ∧ b ≤ c → x ≤ y := mul_mono h (Nat.mul_comm d c ▸ k)
 theorem mul_quot {a b n d m q : Nat} (h : a * b = m) (k : n / d = q) : b = d →
-    (a ≤ q → m ≤ n) ∧ (d ≠ 0 ∧ m ≤ n → a ≤ q) ∧ (n ≤ m → q ≤ a) ∧ (n < m → q < a) := by
+    (a ≤ q → m ≤ n) ∧ (d ≠ 0 ∧ m ≤ n → a ≤ q) ∧ (n ≤ m → q ≤ a) ∧ (n < m → q < a) ∧ (d ≠ 0 ∧ q ≤ a → n < m + d) := by
   rintro rfl; subst h k
   exact ⟨fun l => Nat.le_trans (Nat.mul_le_mul_right b l) (Nat.div_mul_le_self n b), fun ⟨p, l⟩ => (Nat.le_div_iff_mul_le (Nat.pos_of_ne_zero p)).mpr l,
-    fun l => Nat.div_le_of_le_mul (Nat.mul_comm a b ▸ l), fun l => Nat.div_lt_of_lt_mul (Nat.mul_comm a b ▸ l)⟩
+    fun l => Nat.div_le_of_le_mul (Nat.mul_comm a b ▸ l), fun l => Nat.div_lt_of_lt_mul (Nat.mul_comm a b ▸ l),
+    fun ⟨p, l⟩ => Nat.lt_of_lt_of_le (Nat.lt_mul_of_div_lt (Nat.lt_succ_of_le l) (Nat.pos_of_ne_zero p)) (Nat.le_of_eq (Nat.succ_mul a b))⟩
 theorem mul_quot' {a b n d m q : Nat} (h : a * b = m) (k : n / d = q) : a = d →
-    (b ≤ q → m ≤ n) ∧ (d ≠ 0 ∧ m ≤ n → b ≤ q) ∧ (n ≤ m → q ≤ b) ∧ (n < m → q < b) := mul_quot (Nat.mul_comm b a ▸ h) k
+    (b ≤ q → m ≤ n) ∧ (d ≠ 0 ∧ m ≤ n → b ≤ q) ∧ (n ≤ m → q ≤ b) ∧ (n < m → q < b) ∧ (d ≠ 0 ∧ q ≤ b → n < m + d) := mul_quot (Nat.mul_comm b a ▸ h) k
 theorem swap {a b x : Nat} (h : a * b = x) : b * a = x := Nat.mul_comm a b ▸ h
 theorem quot_sum {n d e q x u v : Nat} (h : n / (d + e) = q) (hu : x * d = u) (hv : x * e = v) : x ≤ q → u + v ≤ n := fun l => by
   subst hu hv h; rw [← Nat.mul_add]; exact Nat.le_trans (Nat.mul_le_mul_right _ l) (Nat.div_mul_le_self ..)

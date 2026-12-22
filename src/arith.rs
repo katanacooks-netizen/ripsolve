@@ -279,7 +279,7 @@ impl<'a> Prover<'a> {
                     self.add(format!("q_{n}_{m}"), format!("(=> (and (<= {a} {d}) (<= {b} {c})) (<= |{n}| |{m}|))"), Some(format!("Ripsolve.Flat.mul_mono' d{n} d{m}")), String::new());
                 } else if t.op == "/" {
                     for (k, l, x, y) in [("r", "", &a, &b), ("o", "'", &b, &a)] {
-                        self.add(format!("{k}_{n}_{m}"), format!("(=> (= {y} {d}) (and (=> (<= {x} |{m}|) (<= |{n}| {c})) (=> (and (not (= {d} 0)) (<= |{n}| {c})) (<= {x} |{m}|)) (=> (<= {c} |{n}|) (<= |{m}| {x})) (=> (< {c} |{n}|) (< |{m}| {x}))))"),
+                        self.add(format!("{k}_{n}_{m}"), format!("(=> (= {y} {d}) (and (=> (<= {x} |{m}|) (<= |{n}| {c})) (=> (and (not (= {d} 0)) (<= |{n}| {c})) (<= {x} |{m}|)) (=> (<= {c} |{n}|) (<= |{m}| {x})) (=> (< {c} |{n}|) (< |{m}| {x})) (=> (and (not (= {d} 0)) (<= |{m}| {x})) (< {c} (+ |{n}| {d})))))"),
                             Some(format!("Ripsolve.Flat.mul_quot{l} d{n} d{m}")), String::new());
                     }
                 }
@@ -569,8 +569,12 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
     // axioms of each theorem, for the check only
     let ns = src.lines().find_map(|l| l.strip_prefix("namespace ")).map(|n| format!("{}.", n.trim())).unwrap_or_default();
     let done = format!("{root}/.state/gen/{stem}.check.lean");
-    std::fs::write(&done, format!("{o}\n{}", names.iter().map(|n| format!("#print axioms {ns}{n}\n")).collect::<String>())).map_err(|e| e.to_string())?;
+    let others: Vec<String> = src.match_indices("\ntheorem ").map(|(i, _)| src[i + 9..].split_whitespace().next().unwrap().to_string()).filter(|n| !names.contains(n)).collect();
+    std::fs::write(&done, format!("{o}\n{}", names.iter().chain(&others).map(|n| format!("#print axioms {ns}{n}\n")).collect::<String>())).map_err(|e| e.to_string())?;
     let txt = lean_run(root, &done)?;
+    let standard = |ax: &str| ax.starts_with("does not depend") || ax.starts_with("depends on axioms") && ax.split('[').nth(1).is_some_and(|l| l.trim_end_matches(']').split(", ").all(|a| ["propext", "Classical.choice", "Quot.sound"].contains(&a)));
+    let axioms = |who: &str| txt.split(&format!("'{ns}{who}' ")).nth(1).map(|a| a.split_inclusive(|c| c == ']' || c == '\'').next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or("was not accepted".into());
+    if all { for who in &others { let ax = axioms(who); if !standard(&ax) { all = false; say.push(format!("gap {who}, not written by the tool: Lean says it {ax}")) } } }
     for (i, who) in names.iter().enumerate() {
         if !say[i].starts_with("ok") { continue; }
         let ax = txt.split(&format!("'{ns}{who}' ")).nth(1).map(|a| a.split_inclusive(|c| c == ']' || c == '\'').next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or("was not accepted".into());
@@ -588,8 +592,15 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
 pub fn needed(root: &str, target: &str) -> Res<String> {
     let src = std::fs::read_to_string(target).map_err(|e| e.to_string())?;
     let (mut out, mut names, mut rest) = (String::new(), vec![], src.as_str());
+    let mut by_hand: Vec<String> = vec![];
     while let Some(i) = rest.find("theorem ") {
-        let end = rest[i..].find("by ripsolve").ok_or("a theorem without `by ripsolve`")? + i + 11;
+        // a theorem proved by hand stays as it is
+        let stop = rest[i + 8..].find("theorem ").map_or(rest.len(), |k| i + 8 + k);
+        let Some(end) = rest[i..stop].find("by ripsolve").map(|k| k + i + 11) else {
+            if out.is_empty() { out.push_str(rest[..i].rfind("/--").map_or(&rest[..i], |k| &rest[..k])) } else { by_hand.push(rest[i + 8..].split_whitespace().next().unwrap().to_string()) }
+            rest = &rest[stop..];
+            continue;
+        };
         let (head, thm) = (&rest[..i], &rest[i..end]);
         if out.is_empty() { out.push_str(head.rfind("/--").map_or(head, |k| &head[..k])) }
         let who = thm[8..].split_whitespace().next().unwrap();
@@ -609,11 +620,11 @@ pub fn needed(root: &str, target: &str) -> Res<String> {
         rest = &rest[end..];
     }
     if names.is_empty() { return Ok("no hypotheses".into()); }
-    out.push_str(rest);
+    if let Some(ns) = src.lines().find(|l| l.starts_with("namespace ")) { out.push_str(&format!("end {}\n", &ns[10..])) }
     let file = format!("{root}/.state/gen/{}.needed.lean", std::path::Path::new(target).file_stem().unwrap().to_str().unwrap());
     std::fs::write(&file, out).map_err(|e| e.to_string())?;
     let (t, _) = prove(root, &file, &format!("{file}.out"))?;
     if t.starts_with("invalid") { return Err(t); }
     let idle: Vec<String> = names.iter().filter(|n| t.lines().any(|l| l.starts_with(&format!("ok {} ", n.0)))).map(|n| format!("{} of {}", n.2, n.1)).collect();
-    Ok(if idle.is_empty() { "every hypothesis is needed, or the tool cannot do without it".into() } else { format!("not needed: {}", idle.join(", ")) })
+    Ok(if idle.is_empty() { "every hypothesis is needed, or the tool cannot do without it".into() } else { format!("not needed: {}", idle.join(", ")) } + &if by_hand.is_empty() { String::new() } else { format!("; not looked at: {}", by_hand.join(", ")) })
 }
