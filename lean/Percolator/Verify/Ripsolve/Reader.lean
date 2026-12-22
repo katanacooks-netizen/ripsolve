@@ -352,7 +352,8 @@ partial def settled (now : Now) (P : Expr) : M (Option (Expr × Expr)) := do
       match F.getAppFnArgs with
       | (``And, #[p, q]) => look ((p, ← mkAppM ``And.left #[h]) :: (q, ← mkAppM ``And.right #[h]) :: r)
       | (``Eq, #[_, a', k']) => 
-        if a' != a || k'.hasFVar then return ← look r
+        if k'.hasFVar then return ← look r
+        if !(← withReducible (isDefEq a' a)) then return ← look r
         if (← withTransparency .all (whnf (← mkDecide (← mkEq k' k)))).isConstOf ``Bool.false then return h else look r
       | _ => look r
   let some h ← look now.facts | return none
@@ -1054,9 +1055,83 @@ def rewriting (counts : List (Nat × Expr)) : MetaM Simp.Context := do
 def countIs (ms : Expr) (k : Nat) (r : Name) : MetaM Expr := do
   mkEq (← mkAppM ``LE.le #[u64 k, ← mkAppM ``UInt64.ofNat #[← mkAppM ``List.length #[ms]]]) (mkConst r)
 
+/-- What is known about the transaction before the run: at least `lo` accounts, rewrite rules for the count, and conditions. -/
+structure Given where
+  lo : Nat
+  loH : Expr
+  counts : List (Nat × Expr)
+  facts : List (Expr × Expr) := []
+
+/-- The parts of a condition with their proofs, definitions opened. -/
+partial def openedParts (P h : Expr) : MetaM (List (Expr × Expr)) := do
+  let P ← whnfCore P
+  match P.getAppFnArgs with
+  | (``And, #[a, b]) => return (← openedParts a (← mkAppM ``And.left #[h])) ++ (← openedParts b (← mkAppM ``And.right #[h]))
+  | (``True, _) => return []
+  | (f, _) =>
+    if [``Eq, ``Ne, ``Not, ``Or, ``LE.le, ``LT.lt].contains f then
+      -- words that the statement's own file defines
+      let env ← getEnv
+      return [((← Core.betaReduce (← deltaExpand (← instantiateMVars P) fun n => (env.getModuleIdxFor? n).isNone)), h)]
+    match ← unfoldDefinition? P with
+    | some P' => openedParts P' (← mkExpectedTypeHint h P')
+    | none => return [(P, h)]
+
+/-- The number in `k ≤ m` or `m = k`, and whether it is exact. -/
+def countIn (m P : Expr) : MetaM (Nat × Bool) := do
+  match P.getAppFnArgs with
+  | (``LE.le, #[_, _, a, m']) => if m == m' then if let some k ← lit? a then return (k, false)
+  | (``Eq, #[_, m', a]) => if m == m' then if let some k ← lit? a then return (k, true)
+  | _ => pure ()
+  throwError "the account count of a case must be `(k ≤ ·)` or `(· = k)`:{indentExpr P}"
+/-- The smallest number of accounts in a transaction of the case. -/
+def caseCount (K : Expr) : MetaM Nat := withLocalDeclD `m (mkConst ``Nat) fun m => do
+  let P ← mkAppM ``Case.lenOk #[K, m]
+  return (← (← withLocalDeclD `h P fun h => return (← openedParts P h).map (·.1)).mapM (countIn m)).foldl (fun a (k, _) => max a k) 0
+
+/-- `h : ms.length` is allowed, `hl : n ≤ ms.length`. -/
+def givenCount (S b ms : Expr) (n : Nat) (hl : Expr) (lenOk : Option (Expr × Expr)) : MetaM Given := do
+  let mut lo := n
+  let mut loH := hl
+  let mut hi : Option (Nat × Expr) := none
+  let len ← mkAppM ``List.length #[ms]
+  if let some (P, h) := lenOk then for (P, h) in ← openedParts P h do
+    let (k, exact_) ← countIn len P
+    if k > lo then
+      lo := k
+      loH ← mkExpectedTypeHint (← if exact_ then do mkAppM ``Nat.le_of_eq #[← mkEqSymm h] else pure h) (← mkAppM ``LE.le #[mkNatLit k, len])
+    if exact_ then hi := some (k + 1, ← mkExpectedTypeHint (← mkAppM ``Nat.lt_succ_of_le #[← mkAppM ``Nat.le_of_eq #[h]]) (← mkAppM ``LT.lt #[len, mkNatLit (k + 1)]))
+  let ge ← (List.range (lo + 1)).mapM fun k => do
+    return (k, ← mkExpectedTypeHint (← mkAppOptM ``count_ge #[none, none, none, none, none, none, some S, none, some loH, some (u64 k), some rflTrue]) (← countIs ms k ``True))
+  let few ← match hi with
+    | none => pure []
+    | some (N, h) => (List.range (N + 1)).mapM fun d => do
+      return (N + d, ← mkExpectedTypeHint (← mkAppOptM ``count_few #[none, none, none, none, some b, none, some h, some (u64 (N + d)), some rflTrue]) (← countIs ms (N + d) ``False))
+  return { lo, loH, counts := ge ++ few }
+
+/-- The condition of a case, about the first `j` accounts as in `xj`: a part that names a later account is left out. -/
+def givenFacts (j : Nat) (xj P h : Expr) (simp : Simp.Context) : MetaM (List (Expr × Expr)) := do
+  let jT := mkApp (mkConst ``Fin) (mkNatLit j)
+  let xj ← instantiateMVars xj
+  let mut out := []
+  for (P, h) in ← openedParts P h do
+    let P' ← Meta.transform (← instantiateMVars P) (pre := fun e => do
+      let as := e.getAppArgs
+      if e.getAppFn.isConst && as.size ≥ 2 && as[1]!.isAppOf ``inp then
+        if as.size == 2 then return .done (mkAppN e.getAppFn #[jT, xj])
+        if let some i ← lit? (← mkAppM ``Fin.val #[as[2]!]) then if i < j then
+          return .done (mkAppN e.getAppFn (#[jT, xj, ← mkAppOptM ``OfNat.ofNat #[some jT, some (mkRawNatLit i), none]] ++ as.extract 3 as.size))
+      return .continue)
+    if (P'.find? fun e => e.isAppOfArity ``inp 7 && e != xj).isSome then continue
+    unless ← isDefEq P P' do throwError "the condition of a case names an account in a way that is not read:{indentExpr P}"
+    let (r, _) ← Meta.simp P' simp #[← Simp.getSimprocs]
+    if r.expr.isTrue then continue
+    out := out ++ (← openedParts r.expr (← mkAppM ``Eq.mp #[← r.getProof, ← mkExpectedTypeHint h P']))
+  return out
+
 /-- `name.refuses`: too few accounts, or a repeated one among the first `N`, end in an error. The run is read once for a list that is too short,
 and once for each account that can be the first to repeat an earlier one; before that one, all is as usual. -/
-def refusals (prog : Expr) (N : Nat) (op : Option Nat) (name : Name) : MetaM Unit := do
+def refusals (prog : Expr) (N : Nat) (op : Option Nat) (k : Option Expr) (name : Name) : MetaM Unit := do
   let me ← Term.TermElabM.run' do
     let me ← Term.elabTerm (← `(fun (c : Chain) (ms : List TxAccMeta) (sg : List Pubkey) (ix : ByteArray) (pid : Pubkey) (b : AgaveTxBounds c ms sg ix) (cpi : VerifyCpiHandler) =>
       (ms.length < $(quote N), $(quote N) ≤ ms.length, HandlerContract.StrictInput.Aliased $(quote N) ms))) none
@@ -1065,6 +1140,12 @@ def refusals (prog : Expr) (N : Nat) (op : Option Nat) (name : Name) : MetaM Uni
   lambdaTelescope me fun xs body => do
     let #[c, ms, sg, ix, pid, b, cpi] := xs | throwError "setup"
     let [shortT, longT, aliasT] := parts body | throwError "setup"
+    let len := longT.appArg!
+    -- with a case: its smallest account count, and that the transaction belongs to it
+    let some few_ ← (match k with | some k => do lit? (← mkAppM ``Case.minLen #[k]) | none => pure (some N)) | throwError "minLen must be a number"
+    let shortT ← if k.isNone then pure shortT else mkAppM ``LT.lt #[len, mkNatLit few_]
+    let longT ← match k with | some k => mkAppM ``Case.Has #[k, c, pid, ms, sg, ix] | none => pure longT
+    let long (l : Expr) : MetaM Expr := if k.isSome then mkAppM ``case_long #[l] else pure l
     let S₀ ← mkAppOptM ``anyone #[none, none, none, none, some pid, some b]
     let go (hop : Array (Nat × Expr × Expr)) : MetaM Unit := do
       let procs := #[← Simp.getSimprocs]
@@ -1073,20 +1154,20 @@ def refusals (prog : Expr) (N : Nat) (op : Option Nat) (name : Name) : MetaM Uni
         let ty ← instantiateMVars (← inferType pf)
         mkExpectedTypeHint (← instantiateMVars pf) (← whnfD ty)
       -- the run with the first `n` accounts readable
-      let one (n : Nat) (S hl : Expr) (simp : Simp.Context) (count : Nat) (countH : Expr) (again : Option (Nat × Expr)) (hs : Array Expr) : MetaM Expr := do
+      let one (n : Nat) (S hl : Expr) (simp : Simp.Context) (count : Nat) (countH : Expr) (again : Option (Nat × Expr)) (facts : List (Expr × Expr)) (hs : Array Expr) : MetaM Expr := do
         let inp ← mkAppOptM ``inp #[none, c, ms, sg, ix, pid, hl]
         let pre ← mkAppM ``TxSlotBundle.sPreCpi #[← mkAppM ``HandlerContract.StrictInput.Prefix.slots #[S], cpi]
         let env : Env := { base := xs.extract 0 5 ++ #[mkNatLit n, S, hl, cpi], cpi, S, hl, x := inp, n, ms, ix, pid, pre, known := hop.toList, stops := [], simp, procs, count, countH, refuse := true, again }
         let h ← mkAppM ``At.start #[S, cpi, hl]
         let ws ← mkAppOptM ``List.nil #[← mkAppM ``Wr #[mkNatLit n]]
-        let ((_, pf), _) ← (run { t := pre, ws, room := 4096, h, facts := ← again.toList.mapM fun (_, a) => return (← whnfD (← inferType a), a) } (prog.beta #[mkConst ``ACC_MEM_LO])).run env |>.run {}
+        let ((_, pf), _) ← (run { t := pre, ws, room := 4096, h, facts := (← again.toList.mapM fun (_, a) => return (← whnfD (← inferType a), a)) ++ facts } (prog.beta #[mkConst ``ACC_MEM_LO])).run env |>.run {}
         mkLambdaFVars hs (← fails pf)
       let short ← withLocalDeclD `h shortT fun h => do
-        let few ← (List.range (N + 1)).mapM fun d => do
-          let k := N + d
+        let few ← (List.range (few_ + 1)).mapM fun d => do
+          let k := few_ + d
           return (k, ← mkExpectedTypeHint (← mkAppOptM ``count_few #[none, none, none, none, some b, none, some h, some (u64 k), some rflTrue]) (← countIs ms k ``False))
-        let none_ ← mkAppM ``Nat.zero_le #[longT.appArg!]
-        one 0 S₀ none_ (← rewriting few) 0 none_ none #[h]
+        let none_ ← mkAppM ``Nat.zero_le #[len]
+        one 0 S₀ none_ (← rewriting few) 0 none_ none [] #[h]
       let goal := (← inferType short).bindingBody!
       let Q ← withLocalDeclD `j (mkConst ``Nat) fun j => do
         let St ← mkAppM ``HandlerContract.StrictInput.Prefix #[j, c, ms, sg, ix, pid]
@@ -1097,19 +1178,29 @@ def refusals (prog : Expr) (N : Nat) (op : Option Nat) (name : Name) : MetaM Uni
         let part ← withLocalDeclD `l longT fun l => do
           if j == 0 then return ← withLocalDeclD `S (← mkAppM ``HandlerContract.StrictInput.Prefix #[mkNatLit j, c, ms, sg, ix, pid]) fun S => do
             withLocalDeclD `a (← mkAppM ``Again #[S, mkNatLit j]) fun a => do
-              let pos ← mkAppM ``Nat.lt_of_lt_of_le #[← mkExpectedTypeHint (le 1 N) (← mkAppM ``LT.lt #[mkNatLit 0, mkNatLit N]), l]
+              let pos ← mkAppM ``Nat.lt_of_lt_of_le #[← mkExpectedTypeHint (le 1 N) (← mkAppM ``LT.lt #[mkNatLit 0, mkNatLit N]), ← long l]
               mkLambdaFVars #[l, S, a] (← mkAppOptM ``again_zero #[none, none, none, none, none, none, S, pos, goal, a])
           withLocalDeclD `S (← mkAppM ``HandlerContract.StrictInput.Prefix #[mkNatLit j, c, ms, sg, ix, pid]) fun S => do
             withLocalDeclD `a (← mkAppM ``Again #[S, mkNatLit j]) fun a => do
-              let hl ← mkAppOptM ``fit_of #[mkNatLit j, none, none, l, rflTrue]
-              let hl ← mkExpectedTypeHint hl (← mkAppM ``LE.le #[mkNatLit j, longT.appArg!])
-              let counts ← (List.range (N + 1)).mapM fun k => do
-                return (k, ← mkExpectedTypeHint (← mkAppOptM ``count_ge #[none, none, none, none, none, none, some S₀, none, some l, some (u64 k), some rflTrue]) (← countIs ms k ``True))
-              one j S hl (← rewriting counts) N l (some (j, a)) #[l, S, a]
+              let hN ← long l
+              let hl ← mkAppOptM ``fit_of #[mkNatLit j, none, none, hN, rflTrue]
+              let hl ← mkExpectedTypeHint hl (← mkAppM ``LE.le #[mkNatLit j, len])
+              let own ← match k with
+                | some k => do
+                  let r ← mkAppM ``case_rest #[l]
+                  let xN ← mkAppOptM ``inp #[none, c, ms, sg, ix, pid, hN]
+                  pure (some (← mkAppM ``Case.lenOk #[k, len], ← mkAppM ``And.left #[r], ← mkAppM ``Case.When #[k, xN], ← mkAppM ``And.right #[r]))
+                | none => pure none
+              let g ← givenCount S₀ b ms N hN (own.map fun (P, h, _) => (P, h))
+              let simp ← rewriting g.counts
+              let facts ← match own with
+                | some (_, _, W, hW) => do givenFacts j (← mkAppOptM ``inp #[none, c, ms, sg, ix, pid, hl]) W hW simp
+                | none => pure []
+              one j S hl simp g.lo g.loH (some (j, a)) facts #[l, S, a]
         all ← mkAppOptM ``cases_next #[some Q, some (mkNatLit j), some all, some part]
       let hyps := xs ++ hop.map (·.2.2)
       let ty ← mkForallFVars hyps (← mkArrow (mkOr shortT (mkAnd longT aliasT)) goal)
-      let pf ← instantiateMVars (← mkLambdaFVars hyps (← mkAppOptM ``split_refused #[none, none, none, none, some pid, none, none, some b, some short, some all]))
+      let pf ← instantiateMVars (← mkLambdaFVars hyps (← mkAppOptM ``split_refused #[none, none, none, none, some pid, none, none, none, none, some b, some short, some all]))
       let d := .thmDecl { name := name ++ `refuses, levelParams := [], type := ← instantiateMVars ty, value := pf }
       kernel d; addDecl d
     match op with
@@ -1118,17 +1209,20 @@ def refusals (prog : Expr) (N : Nat) (op : Option Nat) (name : Name) : MetaM Uni
       let (v, ty) ← opEq ix k
       withLocalDeclD `hop ty fun h => go #[(0, v, h)]
 
-/-- `#read_handler name n [op k] [until f g] := prog` defines `name.tree` and proves `name.reads`. -/
-syntax "#read_handler " ident num (&"op" num)? (&"until" ident+)? " := " term : command
+/-- `#read_handler name n [op k] [case C] [until f g] := prog` defines `name.tree` and proves `name.reads`, for the case `C` only if it is given. -/
+syntax "#read_handler " ident num (&"op" num)? (&"case" ident)? (&"until" ident+)? " := " term : command
 
 elab_rules : command
-  | `(#read_handler $nm:ident $k:num $[op $o:num]? $[until $stops:ident*]? := $p:term) => Command.liftTermElabM do
+  | `(#read_handler $nm:ident $k:num $[op $o:num]? $[case $cs:ident]? $[until $stops:ident*]? := $p:term) => Command.liftTermElabM do
     let t0 ← IO.monoMsNow
     let stops := (← (stops.getD #[]).mapM fun s => realizeGlobalConstNoOverloadWithInfo s).toList
     let n := k.getNat
     let prog ← Term.elabTermEnsuringType p (← mkArrow (mkConst ``LeanSVM.Ptr) (mkApp (mkConst ``SolanaM) (mkConst ``Unit)))
     Term.synthesizeSyntheticMVarsNoPostponing
     let prog ← instantiateMVars prog
+    let kase ← cs.mapM fun k => do
+      let k ← Term.elabTermEnsuringType k (mkApp (mkConst ``Case) (mkNatLit n))
+      instantiateMVars k
     let me ← `(fun (c : Chain) (ms : List TxAccMeta) (sg : List Pubkey) (ix : ByteArray) (pid : Pubkey) (hl : $(quote n) ≤ ms.length) =>
       fun (S : HandlerContract.StrictInput.Prefix $(quote n) c ms sg ix pid) (cpi : VerifyCpiHandler) => (inp c ms sg ix pid hl, S.slots.sPreCpi cpi))
     let me ← Term.elabTerm me none
@@ -1136,18 +1230,18 @@ elab_rules : command
     lambdaTelescope (← instantiateMVars me) fun xs body => do
       let #[_, ms, _, ix, pid, hl, S, cpi] := xs | throwError "setup"
       let (_, #[_, _, x, pre]) := body.getAppFnArgs | throwError "setup"
-      let go (hop : Option (Expr × Nat)) : MetaM Unit := do
-        -- the given account count, as rewrite rules
-        let ctx ← rewriting (← (List.range (n + 1)).mapM fun k => do
-          return (k, ← mkExpectedTypeHint (← mkAppOptM ``count_ge #[none, none, none, none, none, none, some S, none, some hl, some (u64 k), some rflTrue]) (← countIs ms k ``True)))
+      let go (hop : Option (Expr × Nat)) (own : Option (Expr × Expr)) : MetaM Unit := do
+        let g ← givenCount S (← mkAppM ``HandlerContract.StrictInput.Prefix.bounds #[S]) ms n hl (← own.mapM fun (h, _) => return (← inferType h, h))
+        let ctx ← rewriting g.counts
+        let facts ← match own with | some (_, h) => givenFacts n x (← inferType h) h ctx | none => pure []
         let known := match hop with
           | some (h, k) => [(0, mkApp3 (mkConst ``OfNat.ofNat [0]) (mkConst ``UInt8) (mkRawNatLit k) (.app (mkConst ``UInt8.instOfNat) (mkRawNatLit k)), h)]
           | none => []
         let base := (xs.extract 0 5).push (← inferType hl).getAppArgs[2]! |>.push S |>.push hl |>.push cpi
-        let env : Env := { base, cpi, S, hl, x, n, ms, ix, pid, pre, known, stops, simp := ctx, procs := #[← Simp.getSimprocs], count := n, countH := hl }
+        let env : Env := { base, cpi, S, hl, x, n, ms, ix, pid, pre, known, stops, simp := ctx, procs := #[← Simp.getSimprocs], count := g.lo, countH := g.loH }
         let h ← mkAppM ``At.start #[S, cpi, hl]
         let ws ← mkAppOptM ``List.nil #[← mkAppM ``Wr #[mkNatLit n]]
-        let ((T, pf), st) ← (run { t := pre, ws, room := 4096, h, facts := [] } (prog.beta #[mkConst ``ACC_MEM_LO])).run env |>.run {}
+        let ((T, pf), st) ← (run { t := pre, ws, room := 4096, h, facts } (prog.beta #[mkConst ``ACC_MEM_LO])).run env |>.run {}
         let t1 ← IO.monoMsNow
         trace "read done"
         let name := (← getCurrNamespace) ++ nm.getId
@@ -1158,7 +1252,7 @@ elab_rules : command
         let v ← instantiateMVars (← mkLambdaFVars data T)
         if v.hasFVar || v.hasMVar then throwError "the tree depends on the proof"
         addDecl <| .defnDecl { name := treeN, levelParams := [], type := ← inferType v, value := v, hints := .abbrev, safety := .safe }
-        let hyps := xs ++ (match hop with | some (h, _) => #[h] | none => #[])
+        let hyps := xs ++ (match hop with | some (h, _) => #[h] | none => #[]) ++ (match own with | some (l, w) => #[l, w] | none => #[])
         let sim ← mkAppM ``Sim #[S, cpi, hl, mkApp (prog.beta #[mkConst ``ACC_MEM_LO]) pre, mkAppN (mkConst treeN) data]
         let pf ← instantiateMVars (← mkLambdaFVars hyps pf)
         let ty ← instantiateMVars (← mkForallFVars hyps sim)
@@ -1168,7 +1262,7 @@ elab_rules : command
         kernel (.thmDecl { name := name ++ `reads, levelParams := [], type := ty, value := pf })
         addDecl <| .thmDecl { name := name ++ `reads, levelParams := [], type := ty, value := pf }
         trace "reads ok"
-        let no ← try refusals prog n (o.map (·.getNat)) name; pure "" catch e =>
+        let no ← try refusals prog n (o.map (·.getNat)) kase name; pure "" catch e =>
           let why := toString ((← e.toMessageData.toString).take 300)
           -- for `step_from`, which cannot go on without the lemma
           addDecl <| .defnDecl { name := name ++ `accepts, levelParams := [], type := mkConst ``String, value := mkStrLit why, hints := .abbrev, safety := .safe }
@@ -1176,6 +1270,11 @@ elab_rules : command
         let t2 ← IO.monoMsNow
         let said := m!"{name}: {st.leaves} paths, {st.steps} steps; read {t1 - t0} ms, Lean check {t2 - t1} ms; proof {sz} nodes, tree {← sizeOf v} nodes{no}"
         if no != "" || (← IO.getEnv "ANYLEAN_VERBOSE").isSome then logInfo said
+      let withCase (k : Option Expr → Option Expr → MetaM Unit) : MetaM Unit := do
+        let some K := kase | k none none
+        withLocalDeclD `len (← mkAppM ``Case.lenOk #[K, ← mkAppM ``List.length #[ms]]) fun l => do
+          withLocalDeclD `when (← mkAppM ``Case.When #[K, x]) fun w => k (some l) (some w)
+      let go (hop : Option (Expr × Nat)) : MetaM Unit := withCase fun l w => go hop (do return (← l, ← w))
       match o with
       | none => go none
       | some o =>

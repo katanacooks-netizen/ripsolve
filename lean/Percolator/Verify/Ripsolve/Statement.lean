@@ -3,6 +3,7 @@ import LeanSVM.Verify.DslSubWordAndSize
 import LeanSVM.Verify.HandlerCpiWriteback
 import LeanSVM.Verify.DslGenericEntry
 import LeanSVM.Verify.StrictInputCore
+import Percolator.Audit.ExitStep
 /-!
 # The words of a generated `ExitStepIff` statement
 
@@ -10,7 +11,7 @@ This is the only file of the tool that a reviewer of a statement needs: `put`, `
 says that some concrete transaction meets its conditions. Everything next to it only finds and checks proofs.
 -/
 namespace Ripsolve.Any
-open LeanSVM LeanSVM.Verify LeanSVM.Verify.HandlerContract LeanSVM.Verify.ConstructiveChainAuto
+open LeanSVM LeanSVM.Verify LeanSVM.Verify.HandlerContract LeanSVM.Verify.ConstructiveChainAuto LeanSVM.Verify.DslTrailAndMatcher Percolator.Audit
 
 /-- One write: account, byte offset, bytes. -/
 structure Wr (n : Nat) where
@@ -56,6 +57,48 @@ def WritesPays {n : Nat} (W : Query.Inputs (Fin n) → Chain → List (Wr n)) (P
     (x : Query.Inputs (Fin n)) (s : Scope) (c : Chain) : Pubkey → Option ChainAcct :=
   (Contract.seq (con x (W x c).reverse) (pays x (P x c))).commit s c
 
+/-! ### Operations with several cases
+
+An operation can treat transactions differently by their number of accounts or by a field: for one kind of action it needs an account that it
+does not even look at for another. Each case then has its own `CaseStepIff`, and `Covers` says that no transaction is left out. -/
+
+/-- One case of an operation, told by the transaction and the state before it only. -/
+structure Case (n : Nat) where
+  /-- how many accounts the transaction gives -/
+  lenOk : Nat → Prop
+  /-- with fewer accounts than this the operation is rejected, whatever they hold -/
+  minLen : Nat
+  /-- what the first `n` accounts, the signers and the instruction hold -/
+  When : Query.Inputs (Fin n) → Prop := fun _ => True
+
+/-- The transaction belongs to this case. -/
+def Case.Has {n : Nat} (k : Case n) (c : Chain) (pid : Pubkey) (ms : List TxAccMeta) (sg : List Pubkey) (ix : ByteArray) : Prop :=
+  ∃ hl : n ≤ ms.length, k.lenOk ms.length ∧ k.When (inp c ms sg ix pid hl)
+
+/-- `ExitStepIff` for one case. A transaction of the case passes iff `Enabled`; it then leaves exactly the accounts `Eff`, and otherwise the
+accounts as they were. A transaction of the case with a repeated account that `roles` does not allow is rejected, and so is any with fewer
+than `minLen` accounts. Accounts after the first `n` may be anything, also a repeated one. -/
+def CaseStepIff {n : Nat} (P : ProgramDispatch) (op : UInt8) (roles : Fin n → DupRole) (k : Case n)
+    (Enabled : Query.Inputs (Fin n) → Scope → Chain → Prop)
+    (Eff : Query.Inputs (Fin n) → Scope → Chain → (Pubkey → Option ChainAcct)) : Prop :=
+  (∀ c pid ms sg ix (S : PrefixWithDup n roles c ms sg ix pid), 0 < ix.size → byteArrayRead ix 0 = op → k.lenOk ms.length →
+    let x := Query.inputs c ms sg ix pid (resolvedSlotIdx roles ms S.lenLe)
+    let s : Scope := ⟨pid, ms, sg⟩
+    k.When x →
+    (P.ok c pid ms sg ix = true ↔ Enabled x s c) ∧
+    (¬ Enabled x s c → (P.run c pid ms sg ix).accts = c.accts) ∧
+    (Enabled x s c → (P.run c pid ms sg ix).accts = Eff x s c)) ∧
+  (∀ c pid ms sg ix, AgaveTxBounds c ms sg ix → 0 < ix.size → byteArrayRead ix 0 = op →
+    k.Has c pid ms sg ix → DupViolates roles ms →
+    P.ok c pid ms sg ix = false ∧ (P.run c pid ms sg ix).accts = c.accts) ∧
+  (∀ c pid ms sg ix, AgaveTxBounds c ms sg ix → 0 < ix.size → byteArrayRead ix 0 = op →
+    ms.length < k.minLen →
+    P.ok c pid ms sg ix = false ∧ (P.run c pid ms sg ix).accts = c.accts)
+
+/-- Every transaction belongs to one of the cases, or has fewer accounts than one of them needs and is rejected. -/
+def Covers (ks : List ((n : Nat) × Case n)) : Prop :=
+  ∀ c pid ms sg ix, (∃ k ∈ ks, ms.length < k.2.minLen) ∨ ∃ k ∈ ks, k.2.Has c pid ms sg ix
+
 /-! ### A concrete transaction -/
 
 /-- `size` bytes with these fields at these offsets, and zero elsewhere. -/
@@ -73,5 +116,9 @@ def keyBytes (k : Pubkey) : List UInt8 := u64ToLeBytes k.w0 ++ u64ToLeBytes k.w1
 def Can {n : Nat} (op : UInt8) (En : Query.Inputs (Fin n) → Scope → Chain → Prop) : Prop :=
   ∃ c pid ms sg ix, ∃ hl : n ≤ ms.length, StrictInput.Prefix n c ms sg ix pid ∧ 0 < ix.size ∧ byteArrayRead ix 0 = op ∧
     En (inp c ms sg ix pid hl) ⟨pid, ms, sg⟩ c
+/-- The same for one case. -/
+def CanCase {n : Nat} (op : UInt8) (k : Case n) (En : Query.Inputs (Fin n) → Scope → Chain → Prop) : Prop :=
+  ∃ c pid ms sg ix, ∃ hl : n ≤ ms.length, StrictInput.Prefix n c ms sg ix pid ∧ 0 < ix.size ∧ byteArrayRead ix 0 = op ∧
+    k.lenOk ms.length ∧ k.When (inp c ms sg ix pid hl) ∧ En (inp c ms sg ix pid hl) ⟨pid, ms, sg⟩ c
 
 end Ripsolve.Any

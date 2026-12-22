@@ -9,12 +9,18 @@ ops() { while read -r name module list; do for o in $list; do
   { echo "import Percolator.Verify.Ripsolve.Step"; echo "import Percolator.$module"
     echo "#read_cover 14 op $o := Percolator.${module%.Dispatch}.dispatch"; } > "$D/${name}_$o.lean"; echo "${name}_$o"
 done; done; }
+# an operation that differs by account count or by a field: every case in its file must be read with the lemma, and the cases must leave nothing out
+cases() { case $1 in Core_22) echo CoreOp22;; Inc_4) echo IncentivesOp4;; Inc_8) echo IncentivesOp8;; esac; }
 one() {
+  c=$(cases "$1"); if [ -n "$c" ]; then
+    perl -0pe 's/^theorem \S+ : CaseStepIff.*?\(by ripsolve\)//msg' "steps/$c.lean" > "$D/$1.lean"
+    r=$(sh lean/gen.sh "$D/$1.lean"); case $r in *"NO refusal"*|*error*) echo "no   $1 in cases: $(echo "$r" | grep -m1 'NO refusal\|error' | cut -c1-180)";; *" rc=0 "*) echo "ok   $1 in $(grep -c '^#read_handler' "$D/$1.lean") cases (steps/$c.lean)";; *) echo "no   $1 in cases: did not finish";; esac; return
+  fi
   r=$(sh lean/gen.sh "$D/$1.lean" | grep -v "^$" | sed 's/^.*\.lean:[0-9:]* *\(error\)*:* *//'); f=$(echo "$r" | grep -v "rc=0" | tr '\n' ' ' | tr -s ' ')
   case $f in *COVERED*) f="ok   $1 ${f#*COVERED }";; *"READ with"*) f="read $1 ${f#*READ }";; *) f="no   $1 $f";; esac
   echo "${f:0:210}" # by characters: half of one at the end would join two lines
 }
-export -f one
+export -f one cases
 ONLY="$*"; ops << 'L' | xargs -P "${JOBS:-4}" -I{} bash -c 'one {}' | sort -V > "$D/all"
 Core Core.Dispatch 0 2 4 5 6 7 8 9 10 11 12 13 14 16 17 19 21 22 23 24 25
 Ewma EwmaOracle 0 1 2

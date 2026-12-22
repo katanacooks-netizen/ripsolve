@@ -113,7 +113,8 @@ partial def firstDone (T : Expr) (facts : List (Expr × Expr)) (k : List (Expr �
 /-- The first successful path for which `k` gives something; `k` gets it as a leaf that claims `False`. `none_`: what to do if there is none. -/
 def onPath {α : Type} (tree : Name) (k : Ctx → Leaf → TermElabM (Option α)) (none_ : TermElabM α) : TermElabM α := do
   let reads ← inferType (Lean.mkConst (tree.getPrefix ++ `reads))
-  forallBoundedTelescope reads (some 9) fun ys _ => do
+  let ofCase := (reads.find? (·.isConstOf ``Case.lenOk)).isSome
+  forallBoundedTelescope reads (some (if ofCase then 11 else 9)) fun ys _ => do
     let xs := ys.extract 0 6
     let hop := ys[8]!
     let #[c, ms, sg, ix, pid, hl] := xs | throwError "reach"
@@ -122,11 +123,14 @@ def onPath {α : Type} (tree : Name) (k : Ctx → Leaf → TermElabM (Option α)
     withLocalDeclD `pos (← mkAppM ``LT.lt #[mkNatLit 0, ← mkAppM ``ByteArray.size #[ix]]) fun pos => do
     withLocalDeclD `after (Lean.mkConst ``Chain) fun after => do
       let x ← setup c ms sg ix pid hl hop after n b
+      let (x, own) ← if !ofCase then pure (x, []) else do
+        let W ← inferType ys[10]!
+        pure ({ x with most := ← caseCount (W.getArg! 1) }, ← openedParts W ys[10]!)
       let some T ← unfoldDefinition? (mkAppN (Lean.mkConst tree) xs) | throwError "tree"
       let ns ← IO.mkRef {}
       let run ← (controlAt MetaM fun back => do
         let r ← firstDone T [(← inferType pos, pos), (← inferType hop, hop)] fun facts => do
-          let .inl l ← leaf x ns facts (Lean.mkConst ``False) | return none
+          let .inl l ← leaf x ns (facts ++ own) (Lean.mkConst ``False) | return none
           back (k x l)
         match r with | some r => pure r | none => back none_)
       return run
@@ -201,7 +205,8 @@ def stateWith (addresses : Array (Expr × String)) (x : Ctx) (names : Names) (pa
   return {
     c := (if clock.isEmpty then "" else "{ ") ++ s!"world {slot} [\n      " ++ ",\n      ".intercalate (each fun i => some s!"\{ key := {key[i]!}, owner := {owner[i]!}, lamports := {lamports[i]!}, data := bytesOf {size[i]!} [{list fields[i]!}] }") ++ "]" ++ (if clock.isEmpty then "" else " with " ++ ", ".intercalate clock.toList ++ " }")
     pid := pid
-    ms := "[" ++ ", ".intercalate (each fun i => some s!"⟨{key[i]!}, {writable[i]!}⟩") ++ "]"
+    -- accounts after the first `n`, where a case asks for more
+    ms := "[" ++ ", ".intercalate ((each fun i => some s!"⟨{key[i]!}, {writable[i]!}⟩") ++ (List.range (x.most - n)).map fun i => s!"⟨person {n + i + 1}, false⟩") ++ "]"
     sg := "[" ++ ", ".intercalate (each fun i => if signer[i]! then some key[i]! else none) ++ "]"
     ix := s!"bytesOf {ixSize} [{list args}]" }
 

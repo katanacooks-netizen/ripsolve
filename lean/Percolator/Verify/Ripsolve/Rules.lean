@@ -1552,9 +1552,11 @@ theorem fails_ite {r : SvmStep Unit} {C : Prop} [Decidable C] {T T' : Res n} (s 
   · exact a s
   · exact b s
 /-- Too few accounts, or a repeated one among the first `N`: all of these end in an error. -/
-theorem split_refused {N : Nat} {P : Prop} (b : AgaveTxBounds c ms sg ix) (a : ms.length < N → P)
-    (k : ∀ j, j < N → N ≤ ms.length → ∀ S : Prefix j c ms sg ix pid, Again S j → P) :
-    (ms.length < N ∨ N ≤ ms.length ∧ StrictInput.Aliased N ms) → P := fun h => h.elim a fun ⟨l, al⟩ => by
+theorem case_long {N : Nat} {k : Case N} (h : k.Has c pid ms sg ix) : N ≤ ms.length := h.elim fun l _ => l
+theorem case_rest {N : Nat} {k : Case N} (h : k.Has c pid ms sg ix) : k.lenOk ms.length ∧ k.When (inp c ms sg ix pid (case_long h)) := h.elim fun _ r => r
+theorem split_refused {N m : Nat} {D P : Prop} (b : AgaveTxBounds c ms sg ix) (a : ms.length < m → P)
+    (k : ∀ j, j < N → D → ∀ S : Prefix j c ms sg ix pid, Again S j → P) :
+    (ms.length < m ∨ D ∧ StrictInput.Aliased N ms) → P := fun h => h.elim a fun ⟨l, al⟩ => by
   obtain ⟨j, lt, S, d⟩ := first_again (pid := pid) b N al; exact k j lt l S d
 end Refusals
 end Ripsolve.Any

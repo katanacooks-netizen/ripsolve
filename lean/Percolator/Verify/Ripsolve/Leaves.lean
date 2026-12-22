@@ -29,6 +29,8 @@ structure Ctx where
   S : Expr
   hl : Expr
   n : Nat
+  /-- how many accounts a state must give, when that is more than `n` -/
+  most : Nat := 0
   /-- the chain after the transaction -/
   after : Expr
   keys : Array Expr

@@ -109,7 +109,32 @@ theorem wide_data {c : Chain} {ms : List TxAccMeta} {sg : List Pubkey} {ix : Byt
   change (c.acctOrEmpty (keyAt ms i h)).data.size + _ < _ at this
   rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.le_add_right ..) this)]
 
-/-- The generic statement, from what the reader proves (`reads`, `refuses`) and the rule at every leaf. -/
+/-- The generic statement for one case, from what the reader proves (`reads`, `refuses`) and the rule at every leaf. -/
+theorem step_case {n : Nat} {prog : Ptr → SolanaM Unit} {op : UInt8} {k : Case n} {En : Query.Inputs (Fin n) → Scope → Chain → Prop}
+    {W : Query.Inputs (Fin n) → Chain → List (Wr n)} {P : Query.Inputs (Fin n) → Chain → List (Pay n)}
+    (T : Chain → (ms : List TxAccMeta) → List Pubkey → ByteArray → Pubkey → n ≤ ms.length → Res n)
+    (reads : ∀ c ms sg ix pid hl (S : StrictInput.Prefix n c ms sg ix pid) (cpi : VerifyCpiHandler), byteArrayRead ix 0 = op →
+      k.lenOk ms.length → k.When (inp c ms sg ix pid hl) → Sim S cpi hl (prog ACC_MEM_LO (S.slots.sPreCpi cpi)) (T c ms sg ix pid hl))
+    (refuses : ∀ c ms sg ix pid (_ : AgaveTxBounds c ms sg ix) (cpi : VerifyCpiHandler), byteArrayRead ix 0 = op →
+      (ms.length < k.minLen ∨ k.Has c pid ms sg ix ∧ StrictInput.Aliased n ms) → ∃ e t, prog ACC_MEM_LO (serializeTxWithCpi c ms sg ix pid cpi) = .err e t)
+    (rule : ∀ c ms sg ix pid (hl : n ≤ ms.length), AgaveTxBounds c ms sg ix → 0 < ix.size → byteArrayRead ix 0 = op → k.When (inp c ms sg ix pid hl) →
+      Rule (inp c ms sg ix pid hl) (En (inp c ms sg ix pid hl) ⟨pid, ms, sg⟩ c) (W (inp c ms sg ix pid hl) c) (P (inp c ms sg ix pid hl) c) (T c ms sg ix pid hl)) :
+    CaseStepIff ⟨prog, defaultCpiHandler⟩ op (fun _ : Fin n => .distinct) k En (WritesPays W P) := by
+  have run : ∀ c pid ms sg ix, ProgramDispatch.run ⟨prog, defaultCpiHandler⟩ c pid ms sg ix = executeChainTxn c pid prog ms sg ix := fun c pid ms sg ix => by
+    simp only [ProgramDispatch.run, ProgramDispatch.exec, serializeTxWithCpi_default]; rfl
+  have no : ∀ c pid ms sg ix, AgaveTxBounds c ms sg ix → byteArrayRead ix 0 = op → (ms.length < k.minLen ∨ k.Has c pid ms sg ix ∧ StrictInput.Aliased n ms) →
+      ProgramDispatch.ok ⟨prog, defaultCpiHandler⟩ c pid ms sg ix = false ∧ (ProgramDispatch.run ⟨prog, defaultCpiHandler⟩ c pid ms sg ix).accts = c.accts := by
+    intro c pid ms sg ix b o h
+    obtain ⟨e, t, r⟩ := refuses c ms sg ix pid b defaultCpiHandler o h
+    simp only [ProgramDispatch.ok, ProgramDispatch.run, ProgramDispatch.exec, r]
+    exact ⟨rfl, rfl⟩
+  refine ⟨?_, fun c pid ms sg ix b _ o h d => no _ _ _ _ _ b o (.inr ⟨h, (dupViolates_iff_aliased_distinct.mp d).2⟩), fun c pid ms sg ix b _ o s => no _ _ _ _ _ b o (.inl s)⟩
+  intro c pid ms sg ix S pos o len x s when_
+  have m := ran (reads c ms sg ix pid S.lenLe S.toStrict defaultCpiHandler o len when_) (rule c ms sg ix pid S.lenLe S.bounds pos o when_)
+  rw [run]
+  exact ⟨m.1, m.2.2, m.2.1⟩
+
+/-- An operation with one case only: `ExitStepIff` itself. -/
 theorem step_pays {n : Nat} {prog : Ptr → SolanaM Unit} {op : UInt8} {En : Query.Inputs (Fin n) → Scope → Chain → Prop}
     {W : Query.Inputs (Fin n) → Chain → List (Wr n)} {P : Query.Inputs (Fin n) → Chain → List (Pay n)}
     (T : Chain → (ms : List TxAccMeta) → List Pubkey → ByteArray → Pubkey → n ≤ ms.length → Res n)
@@ -120,19 +145,13 @@ theorem step_pays {n : Nat} {prog : Ptr → SolanaM Unit} {op : UInt8} {En : Que
     (rule : ∀ c ms sg ix pid (hl : n ≤ ms.length), AgaveTxBounds c ms sg ix → 0 < ix.size → byteArrayRead ix 0 = op →
       Rule (inp c ms sg ix pid hl) (En (inp c ms sg ix pid hl) ⟨pid, ms, sg⟩ c) (W (inp c ms sg ix pid hl) c) (P (inp c ms sg ix pid hl) c) (T c ms sg ix pid hl)) :
     ExitStepIff ⟨prog, defaultCpiHandler⟩ op (fun _ : Fin n => .distinct) (fun _ _ _ => True) En none (WritesPays W P) := by
-  have run : ∀ c pid ms sg ix, ProgramDispatch.run ⟨prog, defaultCpiHandler⟩ c pid ms sg ix = executeChainTxn c pid prog ms sg ix := fun c pid ms sg ix => by
-    simp only [ProgramDispatch.run, ProgramDispatch.exec, serializeTxWithCpi_default]; rfl
-  have no : ∀ c pid ms sg ix, AgaveTxBounds c ms sg ix → byteArrayRead ix 0 = op → (ms.length < n ∨ n ≤ ms.length ∧ StrictInput.Aliased n ms) →
-      ProgramDispatch.ok ⟨prog, defaultCpiHandler⟩ c pid ms sg ix = false ∧ (ProgramDispatch.run ⟨prog, defaultCpiHandler⟩ c pid ms sg ix).accts = c.accts := by
-    intro c pid ms sg ix b o h
-    obtain ⟨e, t, r⟩ := refuses c ms sg ix pid b defaultCpiHandler o h
-    simp only [ProgramDispatch.ok, ProgramDispatch.run, ProgramDispatch.exec, r]
-    exact ⟨rfl, rfl⟩
-  refine ⟨?_, fun c pid ms sg ix b _ o d => no _ _ _ _ _ b o (.inr (dupViolates_iff_aliased_distinct.mp d)), fun c pid ms sg ix b _ o s => no _ _ _ _ _ b o (.inl s)⟩
+  have h := step_case (k := ⟨(n ≤ ·), n, fun _ => True⟩) T (fun c ms sg ix pid hl S cpi o _ _ => reads c ms sg ix pid hl S cpi o)
+    (fun c ms sg ix pid b cpi o h => refuses c ms sg ix pid b cpi o (h.imp id fun ⟨⟨hl, _⟩, a⟩ => ⟨hl, a⟩)) (fun c ms sg ix pid hl b pos o _ => rule c ms sg ix pid hl b pos o)
+  refine ⟨?_, fun c pid ms sg ix b pos o d => h.2.1 c pid ms sg ix b pos o ⟨d.1, d.1, trivial⟩ d, h.2.2⟩
   intro c pid ms sg ix S pos o idx x s _
-  have m := ran (reads c ms sg ix pid S.lenLe S.toStrict defaultCpiHandler o) (rule c ms sg ix pid S.lenLe S.bounds pos o)
-  simp only [SplPre, and_true, run]
-  refine ⟨m.1, ?_, m.2.2, m.2.1⟩
+  have m := h.1 c pid ms sg ix S pos o S.lenLe trivial
+  simp only [SplPre, and_true]
+  refine ⟨m.1, ?_, m.2.1, m.2.2⟩
   rw [Bool.eq_false_iff]; exact not_congr m.1
 
 /-- The same without payments. -/
@@ -140,6 +159,12 @@ theorem step_of {n : Nat} {prog : Ptr → SolanaM Unit} {op : UInt8} {En : Query
     {W : Query.Inputs (Fin n) → Chain → List (Wr n)}
     (h : ExitStepIff ⟨prog, defaultCpiHandler⟩ op (fun _ : Fin n => .distinct) (fun _ _ _ => True) En none (WritesPays W fun _ _ => [])) :
     ExitStepIff ⟨prog, defaultCpiHandler⟩ op (fun _ : Fin n => .distinct) (fun _ _ _ => True) En none (Writes W) := h
+
+/-- The same for one case. -/
+theorem case_of {n : Nat} {prog : Ptr → SolanaM Unit} {op : UInt8} {k : Case n} {En : Query.Inputs (Fin n) → Scope → Chain → Prop}
+    {W : Query.Inputs (Fin n) → Chain → List (Wr n)}
+    (h : CaseStepIff ⟨prog, defaultCpiHandler⟩ op (fun _ : Fin n => .distinct) k En (WritesPays W fun _ _ => [])) :
+    CaseStepIff ⟨prog, defaultCpiHandler⟩ op (fun _ : Fin n => .distinct) k En (Writes W) := h
 
 namespace Follow
 open Lean Meta Elab Term Ripsolve.Any.Read
@@ -211,14 +236,15 @@ def stepWith (nm : Ident) (expected : Expr) (finish : Array Expr → Ctx → Exp
       if let .lit (.strVal why) := d.value then throwError "no rejection lemma: {why}"
     let expected ← instantiateMVars expected
     let T0 := Lean.mkConst tree
-    let all ← `(step_pays $(mkIdent tree) $(mkIdent (tree.getPrefix ++ `reads)) $(mkIdent refuses.constName!) ?rule)
-    let part ← elabTermEnsuringType (← if (expected.find? (·.isConstOf ``WritesPays)).isSome then pure all else `(step_of $all)) expected
+    let one := (expected.find? (·.isConstOf ``CaseStepIff)).isNone
+    let all ← `($(mkIdent (if one then ``step_pays else ``step_case)) $(mkIdent tree) $(mkIdent (tree.getPrefix ++ `reads)) $(mkIdent refuses.constName!) ?rule)
+    let part ← elabTermEnsuringType (← if (expected.find? (·.isConstOf ``WritesPays)).isSome then pure all else if one then `(step_of $all) else `(case_of $all)) expected
     synthesizeSyntheticMVarsNoPostponing
     let some rule := (← getMVarsNoDelayed part)[0]? | throwError "step"
     let ruleT ← instantiateMVars (← rule.getType)
     let leaves : IO.Ref (Array (Leaf × Expr)) ← IO.mkRef #[]
     let pf ← forallTelescope ruleT fun xs G => do
-      let #[c, ms, sg, ix, pid, hl, b, pos, op] := xs | throwError "rule"
+      let #[c, ms, sg, ix, pid, hl, b, pos, op] := xs.extract 0 9 | throwError "rule"
       let R := G.appFn!
       let #[nE, xIn, En, W, P] := R.getAppArgs | throwError "rule"
       let some n ← lit? nE | throwError "account count"
@@ -228,8 +254,10 @@ def stepWith (nm : Ident) (expected : Expr) (finish : Array Expr → Ctx → Exp
       let some pays ← itemsOf P.headBeta | throwError "the payments must be a plain list:{indentExpr P}"
       withLocalDeclD `after (Lean.mkConst ``Chain) fun after => do
       let x ← setup c ms sg ix pid hl op after n b
+      let x ← match xs[9]? with | some w => do pure { x with most := ← caseCount ((← inferType w).getArg! 1) } | none => pure x
       let ns ← IO.mkRef {}
-      let prem ← [pos, op].mapM fun h => return (← inferType h, h)
+      let mut prem ← [pos, op].mapM fun h => return (← inferType h, h)
+      if let some w := xs[9]? then prem := prem ++ (← openedParts (← inferType w) w)
       let none_ ← mkAppOptM ``List.nil #[← mkAppM ``Wr #[mkNatLit n]]
       let close (facts : List (Expr × Expr)) (g : Expr) : MetaM Expr := do
         match ← leaf x ns facts g with
@@ -312,12 +340,55 @@ elab "check_enabled" : tactic => Tactic.withMainContext do
   let t ← Meta.transform (← instantiateMVars (← g.getType)) (pre := fun e => do
     let e := e.headBeta
     if let .letE _ _ v b _ := e then return .visit (b.instantiate1 v)
+    if e.isAppOf ``Case.lenOk || e.isAppOf ``Case.When then return .visit (← whnfR (mkAppN e.getAppFn (e.getAppArgs.set! 1 (← whnf (e.getArg! 1)))))
     if e.getAppFn.isConst && !e.hasLooseBVars then
       if ← isProp e then if (← synthInstance? (.app (mkConst ``Decidable) e)).isNone then if let some e' ← unfoldDefinition? e then return .visit e'
     return .continue)
   Tactic.replaceMainGoal [← g.change t]
   if (t.find? fun e => e.isConstOf ``pdaKey || e.isConstOf ``pdaBump || e.isConstOf ``pda).isSome then Tactic.evalTactic (← `(tactic| simp only [pdaKey, pdaBump, pda_eq]))
   Tactic.evalTactic (← `(tactic| decide +kernel))
+/-- `Covers [⟨n, case⟩, …]`: tries every combination of account counts, and says which transactions no case names. -/
+elab "cover_cases" : tactic => do
+  let [c, pid, ms, sg, ix, no, enough, other] := [`c, `pid, `ms, `sg, `ix, `no, `enough, `other].map mkIdent | throwError "cover_cases"
+  Tactic.evalTactic (← `(tactic| intro $c:ident $pid:ident $ms:ident $sg:ident $ix:ident; refine Classical.byContradiction fun $no => ?_))
+  let ks ← Tactic.withMainContext do
+    let some l := (← (← getLCtx).findFromUserName? `no |>.mapM fun d => instantiateMVars d.type) | throwError "cover_cases"
+    let some l := l.find? fun e => e.isAppOfArity ``List.cons 3 | throwError "the cases must be a plain list"
+    let some ks := items l | throwError "the cases must be a plain list"
+    return ks
+  let rec go (ks : List Expr) (left : List MessageData) : Tactic.TacticM Unit := Tactic.withMainContext do
+    match ks with
+    | [] =>
+      let g ← Tactic.saveState
+      try Tactic.evalTactic (← `(tactic| first | omega | (simp only [inp, Query.inputs, VerifiedHandler.prefixIndex] at *; simp_all; done) | (simp only [inp, Query.inputs, VerifiedHandler.prefixIndex] at *; grind)))
+      catch _ => g.restore; throwError "the cases do not cover every transaction. No case names one with{indentD (MessageData.joinSep left.reverse "\nand ")}"
+    | k :: ks =>
+      let #[_, _, _, K] := k.getAppArgs | throwError "each case must be written ⟨n, CASE⟩"
+      let n := k.getArg! 2
+      let len ← Term.elabTerm (← `(($ms).length)) none
+      let ok ← mkAppM ``Case.lenOk #[K, len]
+      let ok ← withLocalDeclD `h ok fun h => return (← openedParts ok h).map (·.1)
+      let count := match ok with | [] => mkConst ``True | p :: ps => ps.foldl mkAnd p
+      let all := mkAnd (← mkAppM ``LE.le #[n, len]) count
+      let [K, all, n] ← [K, all, n].mapM fun e => (Term.exprToSyntax e : Tactic.TacticM Term) | throwError "cover_cases"
+      let m ← Term.exprToSyntax (← mkAppM ``LT.lt #[len, mkNatLit ((← lit? (← mkAppM ``Case.minLen #[k.getArg! 3])).getD 0)])
+      Tactic.evalTactic (← `(tactic| have few : ¬ $m := fun h => $no (.inl ⟨⟨$n, $K⟩, by simp only [List.mem_cons, true_or, or_true], h⟩)))
+      Tactic.evalTactic (← `(tactic| by_cases $enough:ident : $all))
+      let [yes, not_] ← Tactic.getGoals | throwError "cover_cases"
+      Tactic.setGoals [yes]
+      Tactic.withMainContext do
+        let hl ← Term.elabTerm (← `($(enough).1)) none
+        Term.synthesizeSyntheticMVarsNoPostponing
+        let x ← mkAppOptM ``inp (#[none] ++ (← [`c, `ms, `sg, `ix, `pid].toArray.mapM fun a => do return some (← Term.elabTerm (mkIdent a) none)) ++ #[some (← instantiateMVars hl)])
+        let W ← mkAppM ``Case.When #[k.getArg! 3, x]
+        let ps ← withLocalDeclD `h W fun h => return (← openedParts W h).map (·.1)
+        let P := match ps with | [] => mkConst ``True | p :: ps => ps.foldl mkAnd p
+        Tactic.evalTactic (← `(tactic| have $other:ident : ¬ $(← Term.exprToSyntax P) := fun h => $no (.inr ⟨⟨$n, $K⟩, by simp only [List.mem_cons, true_or, or_true], $(enough).1, $(enough).2, h⟩)))
+        Tactic.evalTactic (← `(tactic| try exact absurd trivial $other))
+        unless (← Tactic.getGoals).isEmpty do go ks (m!"¬ ({P})" :: left)
+      Tactic.setGoals [not_]
+      go ks (m!"not {ok}, the number of accounts of the case {k.getArg! 3}" :: left)
+  go ks []
 end Follow
 
 /-- So the op does succeed on some transaction. -/
@@ -326,4 +397,9 @@ theorem can_run {n : Nat} {prog : Ptr → SolanaM Unit} {op : UInt8} {En : Query
     ∃ c pid ms sg ix, ProgramDispatch.ok ⟨prog, defaultCpiHandler⟩ c pid ms sg ix = true := by
   obtain ⟨c, pid, ms, sg, ix, hl, S, pos, o, e⟩ := w
   exact ⟨c, pid, ms, sg, ix, (h.1 c pid ms sg ix (.ofStrict S hl) pos o trivial).1.mpr ⟨e, trivial⟩⟩
+theorem case_can_run {n : Nat} {prog : Ptr → SolanaM Unit} {op : UInt8} {k : Case n} {En : Query.Inputs (Fin n) → Scope → Chain → Prop} {Eff}
+    (h : CaseStepIff ⟨prog, defaultCpiHandler⟩ op (fun _ : Fin n => .distinct) k En Eff) (w : CanCase op k En) :
+    ∃ c pid ms sg ix, ProgramDispatch.ok ⟨prog, defaultCpiHandler⟩ c pid ms sg ix = true := by
+  obtain ⟨c, pid, ms, sg, ix, hl, S, pos, o, l, w, e⟩ := w
+  exact ⟨c, pid, ms, sg, ix, (h.1 c pid ms sg ix (.ofStrict S hl) pos o l w).1.mpr e⟩
 end Ripsolve.Any

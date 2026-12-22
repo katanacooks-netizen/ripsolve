@@ -7,6 +7,12 @@ use serde_json::Value as V;
 /// One message of Lean: line and column (from 0) in the file, whether it is an error, its text. Only errors and warnings have a position;
 /// what the tool prints is known by its first word, and an axiom list by the name in front.
 struct Msg { line: usize, col: usize, error: bool, text: String }
+/// The first JSON value in `s`, however deep: a long condition is one level per part.
+fn deep(s: &str) -> Result<V, String> {
+    let mut d = serde_json::Deserializer::from_str(s); d.disable_recursion_limit();
+    d.into_iter::<V>().next().ok_or("no goal")?.map_err(|e| e.to_string())
+}
+
 fn messages(txt: &str, file: &str) -> Vec<Msg> {
     let mut out: Vec<Msg> = vec![];
     // the last line is that of lean/gen.sh
@@ -104,7 +110,7 @@ pub fn prove(root: &str, target: &str, out: &str, partial: bool) -> Res<(String,
             let line = own(m.line.saturating_sub(1));
             if let Some(i) = here {
                 if told && word == "FLAT" {
-                    let v = serde_json::Deserializer::from_str(rest).into_iter::<V>().next().ok_or("no goal")?.map_err(|e| e.to_string())?;
+                    let v = deep(rest)?;
                     let d: Dump = (v, Default::default());
                     if matches!(&got[i], Some(Ok(o)) if o.0 != d.0) { got[i] = Some(Err(Some("UNSUPPORTED: Lean tries this place on several goals (inside `first`, `repeat` or `<;>`); give each its own".into()))) }
                     else if got[i].is_none() { got[i] = Some(Ok(d)) }
@@ -140,7 +146,7 @@ pub fn prove(root: &str, target: &str, out: &str, partial: bool) -> Res<(String,
     let mut flat = |open: &str, aside: bool, want: &[usize]| -> Res<Result<Vec<Result<Dump, String>>, String>> {
         let lib = *modules.get_or_insert_with(|| modules_key(root));
         let kept = |n: usize| format!("{root}/.state/dumps/{:016x}", hash(&(open, aside, above(n), lib, lean_side(root))));
-        let mut got: Vec<Option<Result<Dump, String>>> = want.iter().map(|n| std::fs::read_to_string(kept(*n)).ok().and_then(|t| serde_json::from_str(&t).ok()).map(Ok)).collect();
+        let mut got: Vec<Option<Result<Dump, String>>> = want.iter().map(|n| std::fs::read_to_string(kept(*n)).ok().and_then(|t| deep(&t).ok()).and_then(|v| Some((v[0].clone(), serde_json::from_value(v[1].clone()).ok()?))).map(Ok)).collect();
         let mut round = 0;
         loop {
             let miss: Vec<usize> = (0..want.len()).filter(|i| got[*i].is_none()).collect();
