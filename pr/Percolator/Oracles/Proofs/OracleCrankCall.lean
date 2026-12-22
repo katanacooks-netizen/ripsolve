@@ -224,8 +224,9 @@ theorem adapter_call {s u : SvmState} {mkt auth prog : AccountView} {pid : Pubke
       updateOracle_spec.of_call Percolator.Verify.AbstractSimpleSpecs.updateOracle_safe
     Percolator.Verify.AbstractSimpleSpecs.updateOracle_bounded rfl updateOracle_runs
         updateOracle_rejects step hand hReg isCore ord.1 geom passed pos op
-  obtain ⟨_, _, _, list, rules⟩ := oracleFundingAndSnapCpi reg depth fb stack linked pid L.call v u
-      _ _ step hand hReg isCore ord.1 geom passed pos op
+  obtain ⟨_, _, _, list, rules⟩ := oracleFundingAndSnapCpi v u _ _
+      ⟨reg, depth, fb, stack, linked, pid, _, L.call, step, hand, hReg, isCore, ord.1, geom, passed,
+        rfl⟩ pos op
   cases list
   have low : STACK_MEM_HI.toNat ≤ mkt.toNat := mM.1
   refine ⟨⟨memBytes v.mem (L.call.inv v).dataPtr (L.call.inv v).dataLen.toNat, ?_⟩, live fun z =>

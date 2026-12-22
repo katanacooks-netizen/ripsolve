@@ -8,11 +8,13 @@ import LeanSVM.Verify.LinkedCpiAuto
 import Percolator.Oracles.Audit.EwmaOracle
 
 /-!
-# The exact outcome of a Core op
+# What an oracle update does to a market
 
-`OpOutcome` is written once. Its Op 4 and Op 14 instances, and the Op 4 funding rules for a
-transaction, for any caller through CPI, and for a successful crank of either oracle adapter.
-Statements only.
+An oracle update (Op 4) sets the price of a market and moves funding between longs and shorts.
+This file states when an update is allowed (`OracleRulesHold`) and what it changes
+(`OracleEffect`). The same rules hold for an update sent as a transaction, for one that another
+program sends through CPI, and for a crank of either oracle program. The file also states the exact
+outcome of `StartWindDown` (Op 14). It contains statements only.
 -/
 namespace Percolator.Core.Audit
 open LeanSVM LeanSVM.Verify LeanSVM.Verify.HandlerContract LeanSVM.Verify.DslTrailAndMatcher
@@ -20,7 +22,7 @@ open Percolator Percolator.Core Percolator.Core.Impl Percolator.Audit LeanSVM.Ve
 open LeanSVM.Verify.CpiCommitAuto LeanSVM.Verify.CpiSlotEffect LeanSVM.Verify.CpiInvokeAuto
 open LeanSVM.Verify.LinkedCpiAuto Percolator.Oracles.Audit
 
-/-! ## 1. The generic statement -/
+/-! ## 1. The exact outcome of an op -/
 
 /-- What an op may write: the accounts, and in each account the offsets of the 8-byte words. -/
 structure FieldFootprint (n : Nat) where
@@ -28,7 +30,7 @@ structure FieldFootprint (n : Nat) where
   words : Query.Inputs (Fin n) → Pubkey → List UInt64
 
 /-- The exact outcome of op `op`, which takes `n` accounts, for every transaction the runtime can
-build.
+build. `x` is the op's input: its accounts, signers and instruction bytes.
 1. With `n` accounts whose duplicates `roles` allows, it succeeds exactly when `Enabled` holds, and
 then the chain changes by `Eff`.
 2. With fewer accounts, or with another duplicate, it fails.
@@ -65,99 +67,117 @@ def ActiveMarket {n : Nat} [NeZero n] (x : Query.Inputs (Fin n)) : Prop :=
   x.writable 0 = true ∧ (x.acct 0).owner = x.pid ∧ (x.acct 0).data.size = Market.size.toNat ∧
   m.magic = MAGIC_MARKET ∧ m.status = STATUS_ACTIVE
 
-/-! ## 2. Op 4: price and funding (old `OracleRules`, split into its conditions and its effect) -/
+/-! ## 2. The oracle rules
 
-/-- The side that gains (`true` = long) and the size of the combined price and funding move. -/
-def oracleNet (newPrice oldPrice diff : UInt64) (fundSign : UInt8) (fundE6 : UInt64) :
-    Bool × UInt64 :=
-  if newPrice > oldPrice then
-    if fundE6 == 0 then (true, diff)
-    else if fundSign != 0 then (true, diff + fundE6)
-    else if diff >= fundE6 then (true, diff - fundE6)
-    else (false, fundE6 - diff)
-  else if oldPrice > newPrice then
-    if fundE6 == 0 then (false, diff)
-    else if fundSign == 0 then (false, diff + fundE6)
-    else if diff >= fundE6 then (false, diff - fundE6)
-    else (true, fundE6 - diff)
-  else (fundSign != 0, fundE6)
+Prices and funding are in millionths of a dollar. Positions do not store profit. Each side has an
+index, `kLong` and `kShort`; when a side's index moves, every position on that side gains or loses
+in proportion. -/
 
-/-- Credit of the winning side, rounded down. -/
-def gainK (oiW rW dK : Nat) : Nat := if rW = 0 ∨ rW ≤ oiW then dK else oiW * dK / rW
-/-- Debit of the losing side, rounded up. -/
-def lossK (oiL rL dK : Nat) : Nat := if rL = 0 then dK else (oiL * dK + rL - 1) / rL
-
-/-- Exact `kLong` / `kShort` after a move of `netDelta` in favour of `netLong`. -/
-def KUpdate (pre : Market) (netLong : Bool) (netDelta kL kS : UInt64) : Prop :=
-  let dK := netDelta.toNat * K_SCALE.toNat
-  (netDelta = 0 → kL = pre.kLong ∧ kS = pre.kShort) ∧
-  (netDelta ≠ 0 → netLong = true →
-    kL.toNat = pre.kLong.toNat + gainK pre.oiLong.toNat pre.rawBasisLong.toNat dK ∧
-    kS.toNat = pre.kShort.toNat - lossK pre.oiShort.toNat pre.rawBasisShort.toNat dK ∧
-    lossK pre.oiShort.toNat pre.rawBasisShort.toNat dK ≤ pre.kShort.toNat) ∧
-  (netDelta ≠ 0 → netLong = false →
-    kS.toNat = pre.kShort.toNat + gainK pre.oiShort.toNat pre.rawBasisShort.toNat dK ∧
-    kL.toNat = pre.kLong.toNat - lossK pre.oiLong.toNat pre.rawBasisLong.toNat dK ∧
-    lossK pre.oiLong.toNat pre.rawBasisLong.toNat dK ≤ pre.kLong.toNat)
-
-section Op4
+section OracleRules
 variable (slot : UInt64) (ix : ByteArray) (pre : Market)
-/-- Fields of the instruction. -/
-def ixPrice := byteArrayReadU64 ix 1
-def ixSign := byteArrayRead ix 9
-def ixFunding := byteArrayReadU64 ix 10
 
-def priceDiff : UInt64 :=
-  if ixPrice ix ≥ pre.markPrice then ixPrice ix - pre.markPrice else pre.markPrice - ixPrice ix
-def noPositions : Prop :=
+/-- The new price in the instruction. -/
+def ixPrice : UInt64 := byteArrayReadU64 ix 1
+/-- Who receives funding: 0 = shorts, 1 = longs. -/
+def ixSign : UInt8 := byteArrayRead ix 9
+/-- The amount of funding. -/
+def ixFunding : UInt64 := byteArrayReadU64 ix 10
+/-- The instruction moves no funding. -/
+abbrev noFunding : Prop := ixSign ix = 0 ∧ ixFunding ix = 0
+
+/-- The market has no open positions. -/
+abbrev noPositions : Prop :=
   pre.oiLong = 0 ∧ pre.oiShort = 0 ∧ pre.rawBasisLong = 0 ∧ pre.rawBasisShort = 0
-def netMove := oracleNet (ixPrice ix) pre.markPrice (priceDiff ix pre) (ixSign ix) (ixFunding ix)
-/-- Largest move of price plus funding in one update; half of it when the last update was in the
-slot before. -/
-def moveCap : Nat := pre.markPrice.toNat *
-  (if slot == pre.lastOracleSlot + 1 ∧ pre.maxMoveBps > 1 then pre.maxMoveBps >>> 1
-    else pre.maxMoveBps).toNat / BPS_DEN.toNat
 
-/-- The conditions of old `OracleRules`. -/
-def OracleRulesHold : Prop :=
-  pre.lastOracleSlot < slot ∧ 0 < (ixPrice ix).toNat ∧ ixPrice ix ≤ MAX_PRICE ∧
-  (noPositions pre → ixSign ix = 0 ∧ ixFunding ix = 0) ∧
-  (pre.fundingCfg = 0 → ixSign ix = 0 ∧ ixFunding ix = 0) ∧
-  (¬ noPositions pre → (priceDiff ix pre).toNat + (ixFunding ix).toNat ≤ moveCap slot pre ∧
-    (pre.fundingCfg ≠ 0 → ixSign ix ≤ 1)) ∧
-  (¬ noPositions pre ∧ pre.fundingCfg ≠ 0 →
-    (ixFunding ix).toNat ≤
-      oracleFundingCap pre.markPrice pre.fundingCfg (slot - pre.lastOracleSlot))
+/-- The change of the price. -/
+def priceMove : Int := (ixPrice ix).toNat - pre.markPrice.toNat
+/-- What longs gain from the price change and the funding together. Negative: shorts gain it. -/
+def longMove : Int :=
+  if ixSign ix = 0 then priceMove ix pre - (ixFunding ix).toNat
+  else priceMove ix pre + (ixFunding ix).toNat
 
-/-- The remaining reasons to fail: the open-interest limit at the new price, and results that do not
-fit 64 bits. -/
-def OracleFits : Prop :=
-  let dK := (netMove ix pre).2.toNat * K_SCALE.toNat
-  let maxOi := max pre.oiLong.toNat pre.oiShort.toNat
-  (maxOi * (ixPrice ix).toNat + POS_SCALE.toNat - 1) / POS_SCALE.toNat ≤ MAX_MKT_NOTIONAL.toNat ∧
-  (¬ noPositions pre → moveCap slot pre < 2 ^ 64 ∧
-    (pre.fundingCfg ≠ 0 → (priceDiff ix pre).toNat < moveCap slot pre →
-      oracleFundingCap pre.markPrice pre.fundingCfg (slot - pre.lastOracleSlot) < 2 ^ 64)) ∧
-  ((netMove ix pre).2 ≠ 0 → dK < 2 ^ 64 ∧
-    if (netMove ix pre).1 then
-      pre.kLong.toNat + gainK pre.oiLong.toNat pre.rawBasisLong.toNat dK < 2 ^ 64 ∧
-      lossK pre.oiShort.toNat pre.rawBasisShort.toNat dK ≤ pre.kShort.toNat
-    else
-      pre.kShort.toNat + gainK pre.oiShort.toNat pre.rawBasisShort.toNat dK < 2 ^ 64 ∧
-      lossK pre.oiLong.toNat pre.rawBasisLong.toNat dK ≤ pre.kLong.toNat)
+/-- The most that price and funding may move in one update: `maxMoveBps` of the old price, or half
+of that when the last update was one slot ago. -/
+def moveCap : Nat :=
+  let bps := if slot = pre.lastOracleSlot + 1 ∧ 1 < pre.maxMoveBps then pre.maxMoveBps / 2
+    else pre.maxMoveBps
+  pre.markPrice.toNat * bps.toNat / BPS_DEN.toNat
 
-/-- The effect of old `OracleRules`: these five fields move by these amounts, and the rest of the
-record stays. -/
-def OracleEffect (post : Market) : Prop :=
-  KUpdate pre (netMove ix pre).1 (netMove ix pre).2 post.kLong post.kShort ∧
-  post = { pre with
+/-- The rules that every accepted update obeys. -/
+structure OracleRulesHold : Prop where
+  /-- A market is updated at most once in a slot. -/
+  later : pre.lastOracleSlot < slot
+  /-- The new price is positive and not above the maximum. -/
+  price : 0 < ixPrice ix ∧ ixPrice ix ≤ MAX_PRICE
+  /-- Funding goes to longs or to shorts; no other direction exists. -/
+  sign : ixSign ix ≤ 1
+  /-- With no open positions there is no funding. -/
+  empty : noPositions pre → noFunding ix
+  /-- A market with funding switched off has no funding. -/
+  off : pre.fundingCfg = 0 → noFunding ix
+  /-- Funding is at most the market's rate times the time since the last update, counted up to 80
+  hours. -/
+  fundingCap : (ixFunding ix).toNat ≤
+    oracleFundingCap pre.markPrice pre.fundingCfg (slot - pre.lastOracleSlot)
+  /-- With open positions, the price change plus the funding is at most the cap. -/
+  cap : ¬ noPositions pre → (priceMove ix pre).natAbs + (ixFunding ix).toNat ≤ moveCap slot pre
+
+/-- What the winning side is credited for a move `dK`: the part `oi / raw` of it, at most all of it,
+rounded down. -/
+def gainK (oi raw : UInt64) (dK : Nat) : Nat :=
+  if raw = 0 ∨ raw ≤ oi then dK else oi.toNat * dK / raw.toNat
+/-- What the losing side pays for a move `dK`: the part `oi / raw` of it, rounded up. -/
+def lossK (oi raw : UInt64) (dK : Nat) : Nat :=
+  if raw = 0 then dK else (oi.toNat * dK + raw.toNat - 1) / raw.toNat
+
+/-- The new indexes. The side that the move favours is credited, rounded down; the other side pays,
+rounded up. So rounding never favours a trader. With no move, both indexes stay. -/
+def KUpdate (kLong kShort : UInt64) : Prop :=
+  let dK := (longMove ix pre).natAbs * K_SCALE.toNat
+  if 0 ≤ longMove ix pre then
+    kLong.toNat = pre.kLong.toNat + gainK pre.oiLong pre.rawBasisLong dK ∧
+    kShort.toNat + lossK pre.oiShort pre.rawBasisShort dK = pre.kShort.toNat
+  else
+    kShort.toNat = pre.kShort.toNat + gainK pre.oiShort pre.rawBasisShort dK ∧
+    kLong.toNat + lossK pre.oiLong pre.rawBasisLong dK = pre.kLong.toNat
+
+/-- What an accepted update changes. -/
+structure OracleEffect (post : Market) : Prop where
+  /-- Longs and shorts gain and pay by the price change and the funding. -/
+  indexes : KUpdate ix pre post.kLong post.kShort
+  /-- The new price and the slot are recorded, the premium average ages by the time that passed, and
+  every other field of the market stays. -/
+  fields : post = { pre with
     kLong := post.kLong, kShort := post.kShort, markPrice := ixPrice ix, lastOracleSlot := slot
-    premiumEwma := oraclePremiumPure
-      (pre.oiLong == 0 && pre.oiShort == 0 && pre.rawBasisLong == 0 && pre.rawBasisShort == 0)
-      pre.fundingCfg (slot - pre.lastOracleSlot) pre.premiumEwma }
-end Op4
+    premiumEwma := oraclePremiumPure (decide (noPositions pre)) pre.fundingCfg
+      (slot - pre.lastOracleSlot) pre.premiumEwma }
 
-/-- Op 4. Accounts: the market and its oracle authority, which signs. -/
+/-- The other reasons why an update can fail: a position limit, and numbers that do not fit. -/
+structure OracleFits : Prop where
+  /-- The larger side is worth at most the limit at the new price. -/
+  openInterest :
+    (max pre.oiLong.toNat pre.oiShort.toNat * (ixPrice ix).toNat + POS_SCALE.toNat - 1) /
+      POS_SCALE.toNat ≤ MAX_MKT_NOTIONAL.toNat
+  /-- The cap on the move fits 64 bits. -/
+  cap : ¬ noPositions pre → moveCap slot pre < 2 ^ 64
+  /-- The cap on funding fits 64 bits, unless the price alone uses up the cap on the move. -/
+  fundingCap : ¬ noPositions pre → (priceMove ix pre).natAbs < moveCap slot pre →
+    oracleFundingCap pre.markPrice pre.fundingCfg (slot - pre.lastOracleSlot) < 2 ^ 64
+  /-- The scaled move fits 64 bits. -/
+  move : (longMove ix pre).natAbs * K_SCALE.toNat < 2 ^ 64
+  /-- The new indexes exist as 64-bit numbers. So the paying side's index is large enough. -/
+  indexes : ∃ kLong kShort : UInt64, KUpdate ix pre kLong kShort
+
+/-- **The oracle rules**: the update was allowed, its numbers fit, and the market changed from `pre`
+to `post` as it should. -/
+def OracleRules (post : Market) : Prop :=
+  OracleRulesHold slot ix pre ∧ OracleFits slot ix pre ∧ OracleEffect slot ix pre post
+end OracleRules
+
+/-! ## 3. Transactions -/
+
+/-- **Op 4, exactly.** It takes the market and its oracle authority. It succeeds exactly when the
+market is active, its own authority signed, the rules hold and the numbers fit. -/
 def UpdateOracleOutcome : Prop :=
   OpOutcome (n := 2) IxOp.updateOracle (fun _ => .distinct)
     (fun x slot => let pre := Market.readBytes (x.acct 0).data
@@ -168,7 +188,8 @@ def UpdateOracleOutcome : Prop :=
       [Market.kLongOff, Market.kShortOff, Market.premiumEwmaOff, Market.markPriceOff,
         Market.lastOracleSlotOff] else []⟩
 
-/-- Op 14. One account, the market; no signer. It must be stale, and only `status` changes. -/
+/-- **Op 14, exactly.** It takes the market and no signer: anybody may start the wind-down of an
+active market whose price is older than its staleness limit. Only the status changes. -/
 def StartWindDownOutcome : Prop :=
   OpOutcome (n := 1) IxOp.startWindDown (fun _ => .distinct)
     (fun x slot => let pre := Market.readBytes (x.acct 0).data
@@ -177,38 +198,8 @@ def StartWindDownOutcome : Prop :=
       MarketEffect (fun pre post => post = { pre with status := STATUS_WINDDOWN }) x c after)
     ⟨fun x => [x.key 0], fun x k => if k = x.key 0 then [0] else []⟩
 
-/-! ## 3. The Op 4 funding rules: the two rows that ca1d7ab removed -/
-
-/-- Old `OracleRules`, same formulas (`s.slot` is `slot`, reads of `s` at `ix.ptr + i` are reads of
-`ix` at `i`). -/
-def OracleRules (slot : UInt64) (ix : ByteArray) (pre post : Market) : Prop :=
-  let price := byteArrayReadU64 ix 1
-  let sign := byteArrayRead ix 9
-  let funding := byteArrayReadU64 ix 10
-  let diff := if price ≥ pre.markPrice then price - pre.markPrice else pre.markPrice - price
-  let empty := pre.oiLong = 0 ∧ pre.oiShort = 0 ∧ pre.rawBasisLong = 0 ∧ pre.rawBasisShort = 0
-  let net := oracleNet price pre.markPrice diff sign funding
-  let premium := oraclePremiumPure
-    (pre.oiLong == 0 && pre.oiShort == 0 && pre.rawBasisLong == 0 && pre.rawBasisShort == 0)
-    pre.fundingCfg (slot - pre.lastOracleSlot) pre.premiumEwma
-  let fundingRateCap := pre.markPrice.toNat *
-      (((pre.fundingCfg >>> 32) &&& 0xFFFF).toNat * 100 *
-        min (slot - pre.lastOracleSlot).toNat 720000) /
-      (POS_SCALE.toNat * SLOTS_PER_8H.toNat)
-  pre.lastOracleSlot < slot ∧ 0 < price.toNat ∧ price ≤ MAX_PRICE ∧
-    post.markPrice = price ∧ post.lastOracleSlot = slot ∧
-    (empty → sign = 0 ∧ funding = 0) ∧ (pre.fundingCfg = 0 → sign = 0 ∧ funding = 0) ∧
-    (¬ empty → diff.toNat + funding.toNat ≤ pre.markPrice.toNat *
-      (if slot == pre.lastOracleSlot + 1 ∧ pre.maxMoveBps > 1 then pre.maxMoveBps >>> 1
-        else pre.maxMoveBps).toNat / BPS_DEN.toNat ∧ (pre.fundingCfg ≠ 0 → sign ≤ 1)) ∧
-    (¬ empty ∧ pre.fundingCfg ≠ 0 → funding.toNat ≤ fundingRateCap) ∧
-    KUpdate pre net.1 net.2 post.kLong post.kShort ∧
-    { post with
-      kLong := pre.kLong, kShort := pre.kShort, markPrice := pre.markPrice
-      lastOracleSlot := pre.lastOracleSlot } =
-        { pre with premiumEwma := premium }
-
-/-- Both rows: a successful Op 4 obeys `OracleRules`. No premise on the account list. -/
+/-- **Every oracle update that succeeds as a transaction obeys the oracle rules**, whatever accounts
+it lists. `Live`: its writable accounts hold lamports. -/
 def OracleFundingAndSnap : Prop :=
   ∀ c pid ms sg ix, AgaveTxBounds c ms sg ix → Live c ms →
     0 < ix.size → byteArrayRead ix 0 = IxOp.updateOracle → coreOk c pid ms sg ix = true →
@@ -216,36 +207,46 @@ def OracleFundingAndSnap : Prop :=
       (runCore c pid ms sg ix).accts mkt.key = some post ∧
       OracleRules c.slot ix (Market.readBytes pre.data) (Market.readBytes post.data)
 
-/-- An Op 4 call by any program obeys the old `OracleRules`: `accts` are the accounts the call
-names, in order, and `CpiSlotsGeom` says they lie apart in the caller's memory. The market's bytes
-are read in the caller's memory, before the call and after it returned. Two different accounts
-always lie apart, and Core rejects a call whose market and authority are the same account. So
-`CpiSlotsGeom` leaves out only a call that repeats an account after those two. -/
-def OracleFundingAndSnapCpi : Prop :=
-  ∀ (reg : ProgramRegistry) (depth : Nat) (fb : VerifyCpiFullHandler) (stack : List Pubkey)
-    (linked : List (List UInt8)) (pid : Pubkey) (call : CpiCallArgs) (s t : SvmState)
-    (accts : List CpiAccountInfo) (views : List AccountView),
-    let inv := call.inv s
-    let ix := memBytes s.mem inv.dataPtr inv.dataLen.toNat
-    CpiStep call 0 s t →
-    s.cpiHandler = (fun m i => (depthCpiFullHandler reg (depth + 1) fb stack linked m i).1) →
-    reg pid = some Core.dispatch → isProgInv pid s.mem inv →
-    resolveCpiInfos s.mem inv = some accts → CpiSlotsGeom accts views →
-    (∀ a ∈ accts, a ∈ inv.infos) →
-    0 < ix.size → byteArrayRead ix 0 = IxOp.updateOracle →
-    ∃ mkt auth rest, accts = mkt :: auth :: rest ∧
-      OracleRules s.slot ix (Market.readBytes (memBytes s.mem mkt.dataPtr mkt.dataLen.toNat))
-        (Market.readBytes (memBytes t.mem mkt.dataPtr mkt.dataLen.toNat))
+/-! ## 4. Calls from other programs -/
 
-/-- The host's CPI handler when the callee programs of `reg` run linked. -/
+/-- The host's CPI handler: it runs the programs that `reg` deploys, and `fb` for all others. -/
 abbrev linkedHandler (reg : ProgramRegistry) (depth : Nat) (fb : VerifyCpiFullHandler)
     (stack : List Pubkey) (linked : List (List UInt8)) : VerifyCpiHandler :=
   fun m i => (depthCpiFullHandler reg (depth + 1) fb stack linked m i).1
 
-/-- **A successful crank changes its market only as the Op 4 rules allow.** `dispatch` is the oracle
-program; `marketOf` and `coreOf` read the bound market and Core's program id from its config
-account. The rules are asked when the program at that id is Core and the market account holds
-lamports (an account without lamports is not stored). -/
+/-- **A program calls `prog` through CPI and the call returns 0.** `s` is the caller's state before
+the call and `t` after it; `accts` are the accounts of the call, in order, and `ix` its bytes. The
+accounts are ones the caller passed, and they lie apart in its memory. So a call that lists an
+account twice is not covered. -/
+def CallSucceeds (prog : Ptr → SolanaM Unit) (s t : SvmState) (accts : List CpiAccountInfo)
+    (ix : ByteArray) : Prop :=
+  ∃ reg depth fb stack linked pid views, ∃ call : CpiCallArgs,
+    let inv := call.inv s
+    CpiStep call 0 s t ∧ s.cpiHandler = linkedHandler reg depth fb stack linked ∧
+    reg pid = some prog ∧ isProgInv pid s.mem inv ∧
+    resolveCpiInfos s.mem inv = some accts ∧ CpiSlotsGeom accts views ∧
+    (∀ a ∈ accts, a ∈ inv.infos) ∧ ix = memBytes s.mem inv.dataPtr inv.dataLen.toNat
+
+/-- The market in account `a`, read from the caller's memory. -/
+def marketIn (s : SvmState) (a : CpiAccountInfo) : Market :=
+  Market.readBytes (memBytes s.mem a.dataPtr a.dataLen.toNat)
+
+/-- **Every oracle update that another program sends through CPI obeys the oracle rules**, if the
+call succeeds. Core rejects a call whose market and authority are one account, so `CallSucceeds`
+leaves out only calls that repeat an account later in the list. -/
+def OracleFundingAndSnapCpi : Prop :=
+  ∀ s t accts ix, CallSucceeds Core.dispatch s t accts ix →
+    0 < ix.size → byteArrayRead ix 0 = IxOp.updateOracle →
+    ∃ mkt auth rest, accts = mkt :: auth :: rest ∧
+      OracleRules s.slot ix (marketIn s mkt) (marketIn t mkt)
+
+/-! ## 5. The oracle programs -/
+
+/-- **A successful crank of an oracle program changes its market only as the oracle rules allow.**
+`marketOf` and `coreOf` read the market and Core's program id from the crank's config account. The
+rules apply when Core is deployed at that id and the market holds lamports. This does not say that
+the price is the feed's price: it says that some price and funding obey the rules, and that the
+market moved by them. -/
 def CrankObeysOracleRules (dispatch : Ptr → SolanaM Unit) (marketOf coreOf : ByteArray → Pubkey) :
     Prop :=
   ∀ (c : Chain) (pid : Pubkey) (ms : List TxAccMeta) (sg : List Pubkey) (ix : ByteArray)
@@ -259,7 +260,7 @@ def CrankObeysOracleRules (dispatch : Ptr → SolanaM Unit) (marketOf coreOf : B
       let old := c.acctOrEmpty mkt.key
       mkt.key = marketOf cfg ∧
       (reg (coreOf cfg) = some Core.dispatch → old.lamports ≠ 0 →
-        ∃ i, OracleRules c.slot i (Market.readBytes old.data)
+        ∃ update, OracleRules c.slot update (Market.readBytes old.data)
           (Market.readBytes ((commitTx c ms sg post).acctOrEmpty mkt.key).data))
 
 /-- A successful crank of the oracle adapter. -/

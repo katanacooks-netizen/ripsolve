@@ -1,5 +1,5 @@
 import Percolator.Core.Proofs.OpOutcomeKit
-import Percolator.Core.Proofs.OpOutcomeOracleCompute
+import Percolator.Core.Proofs.OpOutcomeOracleRules
 import Percolator.Verify.PromiseWindDown
 
 /-!
@@ -42,24 +42,6 @@ theorem low_byte (d : ByteArray) (o : Nat) : (byteArrayReadU64 d o &&& 255).toUI
   rw [← this]; simp
 
 /-! ## Op 4 -/
-/-- Results that fit exist. -/
-theorem KUpdate_exists {slot : UInt64} {ix : ByteArray} {pre : Market} (f : OracleFits slot ix pre)
-    :
-    ∃ kL kS, KUpdate pre (netMove ix pre).1 (netMove ix pre).2 kL kS := by
-  obtain ⟨_, _, f⟩ := f
-  have small {a : Nat} (h : a < 2 ^ 64) : (UInt64.ofNat a).toNat =
-      a := by rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt h]
-  have kl := pre.kLong.toNat_lt
-  have ks := pre.kShort.toNat_lt
-  by_cases d : (netMove ix pre).2 = 0
-  · exact ⟨pre.kLong, pre.kShort, fun _ => ⟨rfl, rfl⟩, fun h => absurd d h, fun h => absurd d h⟩
-  obtain ⟨_, f⟩ := f d
-  cases b : (netMove ix pre).1 <;> simp only [b, Bool.false_eq_true, ite_false, ite_true] at f
-  · exact ⟨.ofNat _, .ofNat _, fun h => absurd h d, fun _ h => (by cases h), fun _ _ =>
-        ⟨small f.1, small (by omega), f.2⟩⟩
-  · exact ⟨.ofNat _, .ofNat _, fun h => absurd h d, fun _ _ => ⟨small f.1, small (by omega), f.2⟩,
-        fun _ h => (by cases h)⟩
-
 /-- Op 4's handler on any inputs. -/
 theorem updateOracle_eval (x : Query.Inputs (Fin 2)) (slot : UInt64) (sz : Sized x)
     (fs : Contract.Words) (ev : DeclEvent) :
@@ -67,9 +49,8 @@ theorem updateOracle_eval (x : Query.Inputs (Fin 2)) (slot : UInt64) (sz : Sized
       let pre := Market.readBytes (x.acct 0).data
       (ActiveMarket x ∧ x.signer 1 = true ∧ pre.oracleAuth = x.key 1 ∧ 18 ≤ x.ix.size ∧
           OracleRulesHold slot x.ix pre ∧ OracleFits slot x.ix pre) ∧
-      ∃ kL kS prem, KUpdate pre (netMove x.ix pre).1 (netMove x.ix pre).2 kL kS ∧
-        prem = oraclePremiumPure (pre.oiLong == 0 && pre.oiShort == 0 && pre.rawBasisLong == 0 &&
-            pre.rawBasisShort == 0)
+      ∃ kL kS prem, KUpdate x.ix pre kL kS ∧
+        prem = oraclePremiumPure (decide (noPositions pre))
           pre.fundingCfg (slot - pre.lastOracleSlot) pre.premiumEwma ∧
         fs = [(Market.lastOracleSlotOff, slot), (Market.markPriceOff, ixPrice x.ix),
             (Market.premiumEwmaOff, prem),
@@ -81,13 +62,13 @@ theorem updateOracle_eval (x : Query.Inputs (Fin 2)) (slot : UInt64) (sz : Sized
   simp only [size_is (sz 0), low_byte, ActiveMarket]
   constructor
   · rintro ⟨len, a, ⟨⟨⟨w, o, _, m⟩, sg⟩, _, size, st, auth, rfl⟩, ⟨kL, kS, prem⟩, run, rfl, rfl⟩
-    obtain ⟨r, f, k, p⟩ := (oracleCompute_iff (Market.readBytes (x.acct 0).data) slot x.ix kL kS
+    obtain ⟨r, f, k, p⟩ := (oracleCompute_rules (Market.readBytes (x.acct 0).data) slot x.ix kL kS
         prem).mp run
     exact ⟨⟨⟨w, o, size, m, st⟩, sg, of_decide_eq_true auth, len, r, f⟩, kL, kS, prem, k, p, rfl,
         rfl⟩
   · rintro ⟨⟨⟨w, o, size, m, st⟩, sg, auth, len, r, f⟩, kL, kS, prem, k, p, rfl, rfl⟩
     refine ⟨len, _, ⟨⟨⟨w, o, ?_, m⟩, sg⟩, fun _ h => h.elim, size, st, decide_eq_true auth, rfl⟩,
-      (kL, kS, prem), (oracleCompute_iff (Market.readBytes (x.acct 0).data) slot x.ix kL kS
+      (kL, kS, prem), (oracleCompute_rules (Market.readBytes (x.acct 0).data) slot x.ix kL kS
           prem).mpr ⟨r, f, k, p⟩, rfl, rfl⟩
     rw [size]; decide
 
@@ -114,7 +95,7 @@ theorem updateOracle_spec : HandlerSpec updateOracleHandler (fun x slot =>
     simp only [updateOracle_eval x slot sz]
     constructor
     · intro e
-      obtain ⟨kL, kS, k⟩ := KUpdate_exists e.2.2.2.2.2
+      obtain ⟨kL, kS, k⟩ := e.2.2.2.2.2.indexes
       exact ⟨_, _, e, kL, kS, _, k, rfl, rfl, rfl⟩
     · exact fun ⟨_, _, e, _⟩ => e
   effect x slot fs ev sz e := by
@@ -236,24 +217,22 @@ theorem OpOutcome.good {n : Nat} {op : UInt8} {roles : Fin n →
   have len : n ≤ ms.length := Nat.le_of_not_lt fun h => no (.inl h)
   exact ⟨B, len, (rolesAccept_or_dupViolates wf len).resolve_right fun h => no (.inr h)⟩
 
-/-- **Both old rows.** -/
+/-- **Every successful oracle update obeys the rules.** -/
 theorem oracleFundingAndSnap : OracleFundingAndSnap := by
   intro c pid ms sg ix B live pos tag ok
   have S := OpOutcome.good updateOracleOutcome (fun _ => trivial) B pos tag ok
   obtain ⟨en, eff⟩ := updateOracleOutcome.1 c pid ms sg ix S pos tag
-  obtain ⟨⟨pre, post, hp, ha, _, k, e⟩, _⟩ := eff ok live
-  obtain ⟨_, _, _, _, ⟨r1, r2, r3, r4, r5, r6, r7⟩, _⟩ := en.mp ok
+  obtain ⟨⟨pre, post, hp, ha, _, e⟩, _⟩ := eff ok live
+  obtain ⟨_, _, _, _, r, f⟩ := en.mp ok
   rw [show (Query.inputs c ms sg ix pid (resolvedSlotIdx _ ms S.lenLe)).acct 0 =
-      pre from (acct_of hp : c.acctOrEmpty _ = pre)] at r1 r4 r5 r6 r7
+      pre from (acct_of hp : c.acctOrEmpty _ = pre)] at r f
   match ms, S.lenLe with
-  | mkt :: auth :: rest, _ =>
-    exact ⟨mkt, auth, rest, pre, _, rfl, hp, ha, r1, r2, r3, congrArg Market.markPrice e,
-        congrArg Market.lastOracleSlot e,
-      r4, r5, r6, r7, k, by rw [e]⟩
+  | mkt :: auth :: rest, _ => exact ⟨mkt, auth, rest, pre, _, rfl, hp, ha, r, f, e⟩
 
-/-! ## A concrete transaction Both sides hold positions. The price goes from $100 to $101 and
-funding is 1000 (E6), so the move is 1 001 000 in favour of longs. Each side's raw basis is larger
-than its open interest, and neither division is exact. -/
+/-! ## A concrete transaction
+Both sides hold positions. The price goes from $100 to $101 and funding is 1000, so the move is
+1 001 000 in favour of longs. Each side's raw basis is larger than its open interest, and neither
+division is exact. -/
 namespace OracleWitness
 def core : Pubkey := ⟨1, 2, 3, 4⟩
 def market : Pubkey := ⟨5, 6, 7, 8⟩
@@ -293,8 +272,30 @@ theorem live : Live chain metas := by
     · cases h; decide
     · cases h
 
-/-- It succeeds. Longs get 3 336 666 666, the exact 3 336 666 666.67 rounded down. Shorts pay 1 668
-333 334, the exact 1 668 333 333.33 rounded up. -/
+theorem effect (post : Market)
+    (e : OracleEffect chain.slot ix (Market.readBytes marketAcct.data) post) :
+    post.kLong.toNat = K_ZERO.toNat + 3336666666 ∧
+    post.kShort.toNat = K_ZERO.toNat - 1668333334 ∧ post.markPrice = 101000000 := by
+  have facts : longMove ix (Market.readBytes marketAcct.data) = 1001000 ∧
+      gainK (Market.readBytes marketAcct.data).oiLong
+        (Market.readBytes marketAcct.data).rawBasisLong
+        ((1001000 : Int).natAbs * K_SCALE.toNat) = 3336666666 ∧
+      lossK (Market.readBytes marketAcct.data).oiShort
+        (Market.readBytes marketAcct.data).rawBasisShort
+        ((1001000 : Int).natAbs * K_SCALE.toNat) = 1668333334 ∧
+      (Market.readBytes marketAcct.data).kLong = K_ZERO ∧
+      (Market.readBytes marketAcct.data).kShort = K_ZERO ∧ ixPrice ix = 101000000 := by
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
+  generalize Market.readBytes marketAcct.data = pre at e facts
+  obtain ⟨move, gain, loss, long, short, price⟩ := facts
+  obtain ⟨k, fields⟩ := e
+  unfold KUpdate at k
+  rw [move] at k
+  simp only [gain, loss, long, short, show (0 : Int) ≤ 1001000 by decide, ite_true] at k
+  exact ⟨k.1, Nat.eq_sub_of_add_eq k.2, (congrArg Market.markPrice fields).trans price⟩
+
+/-- It succeeds. Longs get 3 336 666 666, the exact 3 336 666 666.67 rounded down. Shorts pay
+1 668 333 334, the exact 1 668 333 333.33 rounded up. -/
 theorem outcome : coreOk chain core metas [authority] ix = true ∧ ∃ post,
     (runCore chain core metas [authority] ix).accts market = some post ∧
     (Market.readBytes post.data).kLong.toNat = K_ZERO.toNat + 3336666666 ∧
@@ -303,21 +304,19 @@ theorem outcome : coreOk chain core metas [authority] ix = true ∧ ∃ post,
   obtain ⟨en, eff⟩ := updateOracleOutcome.1 chain core metas [authority] ix setup (by decide)
       (by decide)
   have ok := en.mpr (by
-    simp only [ActiveMarket, OracleRulesHold, OracleFits, noPositions]
-    exact ⟨⟨by
-        decide +kernel,
-            by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩, by
-            decide +kernel, by decide +kernel, by decide +kernel,
-      ⟨by
-          decide +kernel,
-              by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by
-              decide +kernel,
-                  by decide +kernel⟩, by decide +kernel, by decide +kernel, by decide +kernel⟩)
-  obtain ⟨⟨pre, post, hp, ha, _, k, e⟩, _⟩ := eff ok live
-  cases (hp.symm.trans (show chain.accts market = some marketAcct from rfl))
-  obtain ⟨kl, ks, _⟩ := k.2.1 (by decide +kernel) (by decide +kernel)
-  exact ⟨ok, _, ha, kl.trans (by decide +kernel), ks.trans (by decide +kernel),
-      congrArg Market.markPrice e⟩
+    refine ⟨?_, by decide +kernel, by decide +kernel, by decide +kernel, ?_, ?_⟩
+    · unfold ActiveMarket
+      refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
+    · constructor <;> decide +kernel
+    · refine ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
+        K_ZERO + 3336666666, K_ZERO - 1668333334, ?_⟩
+      unfold KUpdate
+      decide +kernel)
+  obtain ⟨⟨pre, post, hp, ha, _, e⟩, _⟩ := eff ok live
+  have start : chain.accts market = some marketAcct := by simp [chain]
+  have same : pre = marketAcct := Option.some.inj (hp.symm.trans start)
+  subst same
+  exact ⟨ok, _, ha, effect _ e⟩
 end OracleWitness
 
 end Percolator.Core.Proofs

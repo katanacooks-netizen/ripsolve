@@ -316,23 +316,19 @@ theorem HandlerSpec.of_call {n : Nat} [NeZero n] {len : UInt64} {α β : Type}
   rw [same]
   exact rel
 
-/-- **Both old rows, entered through CPI.** -/
+/-- **Every successful oracle update sent through CPI obeys the rules.** -/
 theorem oracleFundingAndSnapCpi : OracleFundingAndSnapCpi := by
-  intro reg depth fb stack linked pid call s t accts views inv ix step handler hReg hProg res geom
-      passed pos tag
-  obtain ⟨hl, h0, ⟨_, _, _, _, ⟨r1, r2, r3, r4, r5, r6, r7⟩, _⟩, data, _, _, k, e⟩ :=
+  rintro s t accts _ ⟨reg, depth, fb, stack, linked, pid, views, call, step, handler, hReg, hProg,
+    res, geom, passed, rfl⟩ pos tag
+  obtain ⟨hl, h0, ⟨_, _, _, _, r, f⟩, data, _, _, e⟩ :=
     updateOracle_spec.of_call Percolator.Verify.AbstractSimpleSpecs.updateOracle_safe
         Percolator.Verify.AbstractSimpleSpecs.updateOracle_bounded rfl
       updateOracle_runs updateOracle_rejects step handler hReg hProg res geom passed pos tag
-  rw [data] at r1 r4 r5 r6 r7
-  have two : 2 ≤
-      accts.length :=
-      by simpa [calleeViewMetas, cpiResolved, show resolveCpiInfos s.mem (call.inv s) =
-      some accts from res] using hl
+  rw [data] at r f
+  have two : 2 ≤ accts.length := by
+    simpa [calleeViewMetas, cpiResolved,
+      show resolveCpiInfos s.mem (call.inv s) = some accts from res] using hl
   match accts, two with
-  | mkt :: auth :: rest, _ =>
-    replace e : Market.readBytes (memBytes t.mem mkt.dataPtr mkt.dataLen.toNat) = _ := e
-    exact ⟨mkt, auth, rest, rfl, r1, r2, r3, congrArg Market.markPrice e,
-        congrArg Market.lastOracleSlot e, r4, r5, r6, r7, k, by rw [e]; rfl⟩
+  | mkt :: auth :: rest, _ => exact ⟨mkt, auth, rest, rfl, r, f, e⟩
 
 end Percolator.Core.Proofs
