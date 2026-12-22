@@ -1,7 +1,7 @@
 # After porting a handler to the DSL: do not write the equivalence proof
 
     .claude/skills/ripsolve/port.sh PROJECT REV FILE OUT.lean HANDLER..
-    # e.g.  port.sh . $(git merge-base HEAD origin/main) Percolator/RewardModule.lean Percolator/Reward/Proofs/RewardDslEq.lean handleStartEpoch handleSettleEpoch
+    # e.g.  port.sh . 08f9fd0 Percolator/RewardModule.lean Percolator/Reward/Proofs/RewardDslEq.lean handleStartEpoch handleSettleEpoch
 
 For each handler it proves `HANDLER_eq : HANDLER input = (do <its text at REV>)`, for every input and state. The old text comes from git: **do not
 copy it, and do not write `…Ref` definitions.** `lake build` FILE's module first; nothing else has to compile.
@@ -11,6 +11,7 @@ The old proofs of the handler go on with `rw [HANDLER_eq]` where they unfolded t
 |---|---|
 | `same HANDLER` | Done. The theorem is in OUT.lean, as plain Lean, checked with the three standard axioms. Do not read or edit it. |
 | `open HANDLER: first difference …` | Read these few lines only. A changed check, field or order: fix the port, unless the change is intended. The same thing written differently: prove that one small step by hand and keep the rest. |
+| `unchanged HANDLER` | Nothing was compared: the handler and all it reaches have the same text at REV. REV must be the last commit **before** the port. `git merge-base HEAD origin/main` is that only until the port is merged; after that it is the port itself. |
 | `open HANDLER: helper NAME changed since REV` | The handler's text calls NAME, and NAME (a helper, a constant, an error code) is not what it was. Its first difference stands below. If it is only written differently, the tool proves `NAME_eq` itself and says `same`. |
 | `open HANDLER: out of time` | Give it more: `T=900 port.sh …`. If that fails too, the port changes how something is stored (such as one word written for a byte), and that step needs a lemma by hand. |
 
@@ -25,8 +26,10 @@ was made before. What may not: a read that moves across a store or a call (they 
 assume), the order of stores.
 
 How it works: both versions are walked action by action. The same action on both sides is stepped over without looking inside, a name is unfolded only
-where the two differ, and what follows an `if` is compared once, not once per branch. A stopped run takes its Lean processes with it.
+where the two differ, and what follows an `if` is compared once, not once per branch. If that
+fails, the whole handler is simplified at once, which was the first method. A stopped run takes its Lean processes with it.
 
-Checked on real ports: the five Reward handlers, four of Insurance, both of the oracle adapter, EWMA `Init`; none takes more than half a minute. Still open:
-EWMA `Crank` and `TriggerSettle` (a byte stored as part of a word), Incentives `InitEpochPool` (reads `cfg`'s key before the stores, not after the first
-one). `targets/port/run.sh PROJECT` tests this tool.
+Checked on real ports, each against the commit before it (`targets/port/landed.sh PROJECT..`): the five Reward handlers, both of the oracle adapter, EWMA `Init`,
+Matcher `InitPropAmm`. Still open: independent stores in another order, a byte stored as part of a word (EWMA `Crank` and `TriggerSettle`, Matcher `UpdatePropAmm`), fields
+stored over a zero fill against one store per word (Insurance `InitPool`), Incentives `InitEpochPool` (reads `cfg`'s key before the stores, not after the
+first one). `targets/port/run.sh PROJECT` tests this tool.

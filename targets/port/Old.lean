@@ -104,4 +104,23 @@ def open_continuation (p : Ptr) (n : UInt64) : SolanaM Unit := do
     SolanaM.require (a > 5) 7
   SolanaM.require (b == 1) 8
   storeU64 p 16 b
+
+/-! The accounts through a record on one side, also in the addresses of stores and in what is known. -/
+structure Cursor where
+  slot : Bool → UInt64
+
+def same_record (p q : Ptr) : SolanaM Unit := do
+  let a ← loadU64 p 8
+  storeU64 q 8 a
+  if a > 5 then
+    storeU64 p 16 a
+    log64 a 1 2 3 4
+  let b ← loadU64 q 24
+  SolanaM.require (b > 1) 7
+  storeU64 q 32 b
+  log64 b 1 2 3 4
+
+def idle_sameText (p : Ptr) : SolanaM Unit := do
+  let a ← loadU64 p 8
+  storeU64 p 16 a
 end Percolator.Tiny

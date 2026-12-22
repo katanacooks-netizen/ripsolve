@@ -5,7 +5,11 @@ port.py --helpers DIR                           what the old texts reach and wha
 port.py --collect DIR OUT HANDLER..             answers, and OUT with the proofs that were found"""
 import json, os, re, struct, subprocess, sys
 OPTIONS = ['set_option linter.unusedSimpArgs false', 'set_option maxRecDepth 8000', 'set_option maxHeartbeats 4000000']
-HELPERS = re.search(r'-- helpers.*?\n(.*?)-- end of helpers', open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'PortEq.lean')).read(), re.S)[1].replace('\ntheorem', '\nprivate theorem').replace('theorem ', 'private theorem ', 1).strip()
+def lemmas(tool):
+    """The lemmas of a tool as they stand in the finished file."""
+    text = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), tool + '.lean')).read()
+    text = re.search(r'-- helpers.*?\n(.*?)-- end of helpers', text, re.S)[1].replace('\ntheorem', '\nprivate theorem').replace('theorem ', 'private theorem ', 1).strip()
+    return f'namespace {tool}\n{text}\nend {tool}\n\n'
 
 
 DECL = r'((?:(?:private|protected|noncomputable|partial|unsafe|nonrec|scoped|local)\s+)*)(def|abbrev|structure|class|inductive|instance|theorem|lemma|opaque|axiom)\b\s*([^\s:({\[]*)'
@@ -150,6 +154,8 @@ def test_file(out, i, module, f, c, args_of):
     search = [l.replace('4000000', '0') if 'maxHeartbeats' in l else l for l in top]
     open(f'{out}/{i}.thm', 'w').write('\n'.join(thm))
     open(f'{out}/{i}.lean', 'w').write('\n'.join(['import PortEq', *search, *thm, '  port_eq', f'end {c["space"]}', '']))
+    # the second way, tried when the first one fails
+    open(f'{out}/{i}.whole.lean', 'w').write('\n'.join(['import PortEqWhole', *top, *thm, '  port_eq_whole', f'end {c["space"]}', '']))
     open(f'{out}/{i}.top', 'w').write('\n'.join(top)); open(f'{out}/{i}.space', 'w').write(c['space'])
     return True
 
@@ -161,7 +167,12 @@ def write(project, rev, path, module, out, *names):
         c = next((c for c in f.all if c['kind'] == 'def' and c['name'].split('.')[-1] == n), None)
         if c is None: sys.exit(f'no def {n} in {path} at {rev}')
         if not test_file(out, n, module, f, c, None): sys.exit(f'{n} at {rev} is not of the form `def {n} (..) : SolanaM Unit := do`')
-    json.dump(dict(project=project, rev=rev, module=module, todo=names, done={}, texts={n: next(c['text'] for c in f.all if c['name'].split('.')[-1] == n) for n in names}), open(f'{out}/state', 'w'))
+    # handlers whose own text is today what it was at REV, in this file or wherever it is now
+    old = {n: next(c for c in f.all if c['kind'] == 'def' and c['name'].split('.')[-1] == n) for n in names}
+    here = {path, *(git(project, 'grep', '-lE', '--untracked', rf"def ({'|'.join(names)})([^A-Za-z0-9_]|$)", '--', '*.lean') or '').split()}
+    now = [c for q in here if os.path.exists(f'{project}/{q}') for c in File(open(f'{project}/{q}').read()).all]
+    same = [n for n in names if any(c['name'] == old[n]['name'] and c['text'] == old[n]['text'] for c in now)]
+    json.dump(dict(project=project, rev=rev, module=module, todo=names, done={}, same=same, texts={n: next(c['text'] for c in f.all if c['name'].split('.')[-1] == n) for n in names}), open(f'{out}/state', 'w'))
 
 def helpers(d):
     """For each text just tested: which definitions that it reaches are not what they were at REV."""
@@ -244,8 +255,9 @@ def collect(d, out, *names):
             seen.add(h)
             if h not in s['done']: return h, why
             if b := broken(h, seen): return (h, why) if b[1] is None else b
-    keep, shown = [], []
+    keep, shown, idle = [], [], []
     for n in names:
+        if n in s['same'] and s['done'].get(n) == {}: idle.append(n); print(f'unchanged {n}: identical text at REV, nothing was compared. Name the commit before the port'); continue
         if n in said: print(f'open {n}: {said[n]}'); continue
         seen = set(); b = broken(n, seen)
         if b:
@@ -253,14 +265,14 @@ def collect(d, out, *names):
             if b[0] in said and b[0] not in shown: shown.append(b[0]); print('  ' + said[b[0]].replace('\n', '\n  '))
         else: keep.append(n); keep += [h for h in seen if h in proofs and h not in keep]; print(f'same {n}')
     done = [n for n in names if n in keep]
-    if not done: return 1
-    space = read(done[0] + '.space'); text = '/- Written by ripsolve port.sh: ported handlers equal their text before the port. -/\n' + '\n'.join(l for l in read(done[0] + '.top').split('\n') if l.startswith('import ')) + '\nnamespace PortEq\n' + HELPERS + '\nend PortEq\n\n' + '\n'.join(l for l in read(done[0] + '.top').split('\n') if not l.startswith('import ')) + '\n\n' + '\n\n'.join(proofs[n] for n in done) + f'\n\nend {space}\n'
+    if not done: return 4 if idle else 1
+    space = read(done[0] + '.space'); text = '/- Written by ripsolve port.sh: ported handlers equal their text before the port. -/\n' + '\n'.join(l for l in read(done[0] + '.top').split('\n') if l.startswith('import ')) + '\n' + ''.join(lemmas(t) for t in ('PortEq', 'PortEqWhole') if any(t + '.' in proofs[n] for n in keep)) + '\n'.join(l for l in read(done[0] + '.top').split('\n') if not l.startswith('import ')) + '\n\n' + '\n\n'.join(proofs[n] for n in done) + f'\n\nend {space}\n'
     for h in keep:
         if h not in names: text += '\n' + '\n'.join(l for l in read(h + '.top').split('\n') if not l.startswith('import ')) + f'\n{proofs[h]}\nend {read(h + ".space")}\n'
     os.makedirs(os.path.dirname(out), exist_ok=True); open(out, 'w').write(text)
     full = [read(n + '.space') + '.' + n.split('.')[-1] + '_eq' for n in keep]
     open(f'{d}/check.lean', 'w').write(text + '\n'.join(f'#print axioms {n}' for n in full) + '\n')
-    return 0 if len(done) == len(names) else 3
+    return 4 if idle else 0 if len(done) == len(names) else 3
 
 if __name__ == '__main__':
     if sys.argv[1] == '--collect': sys.exit(collect(*sys.argv[2:]))

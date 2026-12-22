@@ -117,4 +117,25 @@ def secondPart (p : Ptr) (n : UInt64) : SolanaM UInt64 := do
 def open_continuation (p : Ptr) (n : UInt64) : SolanaM Unit := do
   let b ← secondPart p n
   storeU64 p 16 b
+
+/-! The accounts through a record on one side, also in the addresses of stores and in what is known. -/
+structure Cursor where
+  slot : Bool → UInt64
+
+def cursor (p q : Ptr) : Cursor := ⟨fun | true => p | false => q⟩
+def recordPart (c : Cursor) : SolanaM Unit := do
+  let a ← loadU64 (c.slot true) 8
+  storeU64 (c.slot false) 8 a
+  if a > 5 then
+    storeU64 (c.slot true) 16 a
+    log64 a 1 2 3 4
+  let b ← loadU64 (c.slot false) 24
+  SolanaM.require (b > 1) 7
+  storeU64 (c.slot false) 32 b
+  log64 b 1 2 3 4
+def same_record (p q : Ptr) : SolanaM Unit := recordPart (cursor p q)
+
+def idle_sameText (p : Ptr) : SolanaM Unit := do
+  let a ← loadU64 p 8
+  storeU64 p 16 a
 end Percolator.Tiny

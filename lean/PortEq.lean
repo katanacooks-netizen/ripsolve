@@ -111,6 +111,8 @@ theorem check_prop {c : Prop} {d : Decidable c} {f : Unit → SolanaM β} : At (
   cases d
   all_goals rfl
 theorem head_is {m m' : SolanaM α} {f : α → SolanaM β} (e : m = m') : At (m >>= f) s = At (m' >>= f) s := by rw [e]
+theorem side_is {x y : SvmStep β} (e : x = y) : x = y := e
+theorem state_is {m : SolanaM β} {s' : SvmState} (e : s = s') : At m s = At m s' := by rw [e]
 theorem last_is {m m' : SolanaM β} (e : m = m') : At m s = At m' s := by rw [e]
 theorem ite_is {c c' : Prop} {d : Decidable c} {x y : SvmStep β} (e : c = c') : @ite _ c d x y = @ite _ c' (e ▸ d) x y := by subst e; rfl
 theorem if_yes {c : Prop} {d : Decidable c} {x y : SvmStep β} (h : c) : @ite _ c d x y = x := ite_eq_left h
@@ -238,6 +240,13 @@ def knows (c : Expr) : MetaM Bool := do
     if t == c then return true
     if t.isForall || t.isLet || t.getAppFn != c.getAppFn then return false
     withReducible <| withoutModifyingState <| isDefEq t c
+
+/-- A definition of the program that makes a record; numbers are structures too, but not of ours. -/
+def isRecord (n : Name) : MetaM Bool := do
+  if !(← unfoldable false n) then return false
+  let env ← getEnv
+  let some c := env.find? n | return false
+  forallTelescope c.type fun _ t => return t.getAppFn.constName?.any fun s => isStructure env s && [`LeanSVM, `Percolator].contains s.getRoot
 
 structure Walk where
   base : String
@@ -391,6 +400,13 @@ partial def Walk.go (w : Walk) (depth : Nat) : TacticM Unit := do
     let m := if inBind then m.getArg! 4 else m
     if e.isAppOf ``At then if let some n := m.consumeMData.getAppFn.constName? then if ← isMatcher n then
       if ← w.does depth s!"refine @{if left then "to_left" else "to_right"} (@{if inBind then "head_is" else "last_is"} (by simp -zeta only; rfl)) ?_" then return ← w.go depth
+  -- a record of the program (such as the accounts of a DSL handler) is opened as soon as it stands there: its fields are in addresses
+  let (L0, R0) := (consts l, consts r)
+  for (mine, yours, left) in [(L0, R0, true), (R0, L0, false)] do
+    let mut records := #[]
+    for n in mine.toList do if !yours.contains n then if ← isRecord n then records := records.push n
+    if !records.isEmpty then
+      if ← w.does depth s!"refine @{if left then "to_left" else "to_right"} (@side_is (by simp -zeta only [{", ".intercalate (records.map toString).toList}, {w.base}]; rfl)) ?_" then return ← w.go depth
   let (here, there) := (← lets l, ← lets r)
   let is (k : Bool) (x : Option (Bool × Nat)) := x.any (·.1 == k)
   -- a value is put in at once; a continuation waits until the other side has come to its own
@@ -449,7 +465,10 @@ partial def Walk.go (w : Walk) (depth : Nat) : TacticM Unit := do
     | .done | .wait => pure ()
   -- the same action on both sides
   match a, b with
-  | .bind _, .bind _ => if ← next "refine @both_call (fun _ _ => ?_)" then return
+  | .bind _, .bind _ =>
+    -- states that are written differently are not compared by computing: that takes forever
+    let how := if l.getArg! 2 == r.getArg! 2 then "" else "with_reducible "
+    if ← next (how ++ "refine @both_call (fun _ _ => ?_)") then return
   | .cond _, .cond _ => if ← branches "refine @step_if (fun _ => ?_) (fun _ => ?_)" then return
   | .wait, _ | _, .wait => pure ()
   | _, _ => if ← w.does depth "with_reducible rfl" then return
@@ -461,6 +480,7 @@ partial def Walk.go (w : Walk) (depth : Nat) : TacticM Unit := do
     | .done | .wait => none
   let names (e : Option Expr) : NameSet := (e.map consts).getD {}
   let (A, B) := (names (headOf a), names (headOf b))
+  let failed ← IO.mkRef (#[] : Array String)
   let open_ (how : Open) (left : Bool) (v : View) (mine yours whole : NameSet) : TacticM Bool := do
     let some e := headOf v | return false
     let way := match v with | .bind _ => "head_is" | .last _ => "last_is" | _ => "ite_is"
@@ -468,6 +488,8 @@ partial def Walk.go (w : Walk) (depth : Nat) : TacticM Unit := do
       let shown := ", ".intercalate ((names.map toString).toList ++ [w.base])
       let t := side left s!"(@{way} (by simp -zeta only [{shown}]; rfl))"
       -- no change is no step
+      if (← failed.get).contains t then return false
+      failed.modify (·.push t)
       let before := e
       let saved ← saveState
       let lines ← w.lines.get
@@ -514,6 +536,15 @@ partial def Walk.go (w : Walk) (depth : Nat) : TacticM Unit := do
     if ← open_ how true a A B R then return
     if ← open_ how false b B A L then return
   if waits then return ← w.shared depth true
+  -- the same program: the states may be written differently
+  if l.isAppOf ``At && r.isAppOf ``At then
+    let (s, s') := (l.getArg! 2, r.getArg! 2)
+    let (S, S') := (consts s, consts s')
+    for (mine, yours, left) in [(S, S', true), (S', S, false)] do
+      let mut names := #[]
+      for n in mine.toList do if !yours.contains n then if ← unfoldable false n then names := names.push n
+      if !names.isEmpty then
+        if ← next (side left s!"(@state_is (by simp -zeta only [{", ".intercalate ((names.map toString).toList ++ [w.base])}]; rfl))") then return
   stuck
 
 end
