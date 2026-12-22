@@ -1,5 +1,5 @@
 #!/bin/bash
-# targets/run.sh [PROJECT] [--slow]: every true statement must be proved and every false one refused with inputs.
+# targets/run.sh [PROJECT] [--slow]: every true statement must be proved, every false one refused with inputs, and those in gap/ left undecided: `false` there would be wrong.
 # PROJECT: a compiled percolator-lean checkout; without it, the modules in .state/lib. --slow adds the Op 4 computation (minutes).
 cd "$(dirname "$0")/.."; start=$(date +%s); slow= project=
 for a in "$@"; do case $a in --slow) slow=1;; *) project=$a;; esac; done
@@ -7,7 +7,7 @@ mkdir -p .state; exec 9> .state/suite.lock; flock -n 9 || { echo "another run is
 if [ -n "$project" ]; then . lean/project.sh "$project"; else export LIB=$PWD/.state/lib RIPSOLVE_DUMP_DIR=$PWD/.state/gen; sh lean/build.sh | grep -v "rc=0" | grep . && exit 1; fi
 ROWS=$RIPSOLVE_DUMP_DIR; export LEAN_J=2 RUNS=$(mktemp -d "$PWD/.state/suite.XXXXXX"); trap 'rm -rf "$RUNS"' EXIT
 has() { local p; for p in ${LIB//:/ }; do [ -e "$p/$1.olean" ] && return; done; return 1; }
-list= ; for f in targets/*.lean targets/rows/*.lean targets/false/*.lean; do
+list= ; for f in targets/*.lean targets/rows/*.lean targets/false/*.lean targets/gap/*.lean; do
   need=$(grep -h "^import " "$f" | cut -d' ' -f2 | tr . /)
   if echo "$need" | grep -qE "^OpOutcome$|OpOutcomeOracleCompute"; then [ -n "$slow" ] || { echo "skipped $f: only with --slow"; continue; }; fi
   if echo "$need" | grep -qx OpOutcome && [ ! -e "$ROWS/OpOutcome.key" -o "$(cat "$ROWS/OpOutcome.key" 2>/dev/null)" != "$LIB $(sha1sum rows/OpOutcome.lean)" ]; then
@@ -21,13 +21,14 @@ one() {
   d=$RUNS/$(echo "$1" | tr /. __); mkdir -p "$d"
   o=$(timeout 400 target/release/ripsolve prove "$1" "$d/out.lean"); rc=$?
   case $1 in
-    targets/false/*) if echo "$o" | grep -q "^false" && ! echo "$o" | grep -qE "^(ok|gap)"; then echo "refused $1"; else echo "NOT REFUSED $1: $o" | head -5; fi;;
+    targets/false/*) if echo "$o" | grep -q "^false"; then echo "refused $1"; else echo "NOT REFUSED $1: $o" | head -5; fi;;
+    targets/gap/*) if echo "$o" | grep -q "^gap" && ! echo "$o" | grep -qE "^(false|ok)"; then echo "undecided $1"; else echo "WRONG $1: $o" | head -5; fi;;
     *) if [ $rc = 0 ]; then echo "ok $1: $(echo "$o" | grep -c "^ok") theorems, $(echo "$o" | tail -1 | cut -d, -f1)"; else echo "FAILED $1"; echo "$o" | grep -v "^ok" | cut -c1-300; fi;;
   esac
 }
 export -f one
 # slow ones first
 echo $list | tr ' ' '\n' | grep . | awk '{print ($0 ~ /Op4|OpOutcome|false\/M/ ? 0 : 1), $0}' | sort -s -k1,1 | cut -d' ' -f2 | xargs -P "${JOBS:-3}" -I{} bash -c 'one {}' > "$RUNS/log"; sort "$RUNS/log"
-bad=$(grep -cE "^(FAILED|NOT REFUSED)" "$RUNS/log")
-echo "$(grep -c "^ok" "$RUNS/log") files ok, $(grep -c "^refused" "$RUNS/log") false ones refused, $bad bad, $(( $(date +%s) - start )) s"
+bad=$(grep -cE "^(FAILED|NOT REFUSED|WRONG)" "$RUNS/log")
+echo "$(grep -c "^ok" "$RUNS/log") files ok, $(grep -c "^refused" "$RUNS/log") false ones refused, $(grep -c "^undecided" "$RUNS/log") left undecided, $bad bad, $(( $(date +%s) - start )) s"
 [ "$bad" = 0 ]

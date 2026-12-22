@@ -49,5 +49,6 @@ One answer per theorem. The output file is written only if all of them are `ok` 
 - **Name the program's own definitions** (`claimCompute`). A formula copied into the statement proves nothing about the program.
 - Add a hypothesis only if the program guarantees it. After `ok`, `prove.sh PROJECT needed FILE.lean` tells which hypotheses named `h…` can be dropped; drop them.
 - State results over `.toNat`, so that wrap-around at 2^64 cannot make a claim true by accident.
+- Signed amounts (`Int`) and sums over a list of any length, `(ps.map fun p => …).sum`, work: one changed element as `before ++ p :: after`. Example: `targets/OpenPositions.lean`.
 - One plain-English sentence above each theorem. A human reviews the statement, never the proof. Do not weaken it just to get `ok`.
 - **Any number of operations, in any order:** state one step as an `inductive Step`, prove what each step keeps `by ripsolve`, and lift it with `Ripsolve.Flat.Runs.keep` (`ratio_trans` for value per share). Example: `targets/rows/InsNav.lean`.

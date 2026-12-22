@@ -730,7 +730,16 @@ fn suggest(p: &mut Prover, hl: &[String], goal: &V, good: &[Env]) -> Vec<String>
     }
     out
 }
+/// A named value that cannot be just any number, because others in the statement come from the same thing: the sums over one list.
+/// Inputs that rest on one refute nothing.
+fn tied(leaf: &str) -> bool { leaf.contains(".sum") || leaf.contains("List.length") || leaf.ends_with(".length") }
 fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, open: &str, deep: bool, workers: usize) -> Res<Verdict> {
+    Ok(match solve_free(j, z3, names, cache, open, deep, workers)? {
+        Verdict::False(s) if names.values().any(|l| tied(l)) => Verdict::Gap(format!("{s}\n  not decided: the tool knows nothing about how sums over one list are related, and no list may have these. If it is true, add the relation that is missing as a hypothesis or prove it first by induction.")),
+        v => v,
+    })
+}
+fn solve_free(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, open: &str, deep: bool, workers: usize) -> Res<Verdict> {
     // the same flattened statement as last time: the same script
     let file = script_file(cache, open, j);
     if let Ok(s) = std::fs::read_to_string(&file) { return Ok(Verdict::Script(s)); }

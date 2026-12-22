@@ -455,6 +455,85 @@ elab "unwrap_facts" : tactic => do
       let some (_, a, r) := (← instantiateMVars (← (← getFVarId h).getType)).eq? | return false
       return r.isAppOfArity ``UInt64.toNat 1 && r.appArg!.isFVar && !a.isFVar && !a.containsFVar r.appArg!.fvarId!
     if value then evalTactic (← `(tactic| try simp only [← $h:ident]))
+/-! ### Signed numbers and sums over lists
+A signed number is a difference of two natural ones, and a relation between signed numbers one between natural ones. -/
+theorem diff_nat (n : Nat) : (n : Int) = (n : Int) - ((0 : Nat) : Int) := by omega
+theorem diff_lit (z : Int) (n : Nat) (h : z = n) : z = (n : Int) - ((0 : Nat) : Int) := by omega
+theorem diff_any (z : Int) : z = ((z.toNat : Nat) : Int) - (((-z).toNat : Nat) : Int) := by omega
+theorem diff_neg {a : Int} {p n : Nat} (h : a = (p : Int) - n) : -a = (n : Int) - p := by omega
+theorem diff_add {a b : Int} {p n q m : Nat} (h : a = (p : Int) - n) (k : b = (q : Int) - m) : a + b = ((p + q : Nat) : Int) - ((n + m : Nat) : Int) := by omega
+theorem diff_sub {a b : Int} {p n q m : Nat} (h : a = (p : Int) - n) (k : b = (q : Int) - m) : a - b = ((p + m : Nat) : Int) - ((n + q : Nat) : Int) := by omega
+theorem diff_mul {a b : Int} {p n q m : Nat} (h : a = (p : Int) - n) (k : b = (q : Int) - m) :
+    a * b = ((p * q + n * m : Nat) : Int) - ((p * m + n * q : Nat) : Int) := by
+  subst h k; simp only [Int.sub_mul, Int.mul_sub, Int.natCast_add, Int.natCast_mul]; omega
+theorem diff_ite {c : Prop} [Decidable c] {a b : Int} {p n q m : Nat} (h : a = (p : Int) - n) (k : b = (q : Int) - m) :
+    (if c then a else b) = ((if c then p else q : Nat) : Int) - ((if c then n else m : Nat) : Int) := by split <;> assumption
+theorem diff_sum {α : Type _} (l : List α) (f : α → Int) (p n : α → Nat) (h : ∀ x, f x = (p x : Int) - n x) :
+    (l.map f).sum = (((l.map p).sum : Nat) : Int) - (((l.map n).sum : Nat) : Int) := by
+  induction l with
+  | nil => rfl
+  | cons x l ih => simp only [List.map_cons, List.sum_cons, ih, h, Int.natCast_add]; omega
+theorem diff_le {a b : Int} {p n q m : Nat} (h : a = (p : Int) - n) (k : b = (q : Int) - m) : (a ≤ b) = (p + m ≤ q + n) := propext (by omega)
+theorem diff_lt {a b : Int} {p n q m : Nat} (h : a = (p : Int) - n) (k : b = (q : Int) - m) : (a < b) = (p + m < q + n) := propext (by omega)
+theorem diff_eq {a b : Int} {p n q m : Nat} (h : a = (p : Int) - n) (k : b = (q : Int) - m) : (a = b) = (p + m = q + n) := propext (by omega)
+/-- A proof of `e = p - n` for natural `p` and `n`. -/
+partial def diff (e : Expr) : MetaM Expr := do
+  if let some k := e.int? then if 0 ≤ k then return ← mkAppM ``diff_lit #[e, mkNatLit k.toNat, ← mkEqRefl e]
+  match e.getAppFnArgs with
+  | (``Nat.cast, #[_, _, n]) | (``IntCast.intCast, #[_, _, n]) => if (← whnfR (← inferType n)).isConstOf ``Nat then mkAppM ``diff_nat #[n] else mkAppM ``diff_any #[e]
+  | (``Int.ofNat, #[n]) => mkAppM ``diff_nat #[n]
+  | (``Neg.neg, #[_, _, a]) => mkAppM ``diff_neg #[← diff a]
+  | (``HAdd.hAdd, #[_, _, _, _, a, b]) => mkAppM ``diff_add #[← diff a, ← diff b]
+  | (``HSub.hSub, #[_, _, _, _, a, b]) => mkAppM ``diff_sub #[← diff a, ← diff b]
+  | (``HMul.hMul, #[_, _, _, _, a, b]) => mkAppM ``diff_mul #[← diff a, ← diff b]
+  | (``ite, #[_, c, i, a, b]) => mkAppOptM ``diff_ite #[c, i, none, none, none, none, none, none, ← diff a, ← diff b]
+  | (``List.sum, #[_, _, _, l]) =>
+    let (``List.map, #[t, _, f, xs]) := l.getAppFnArgs | mkAppM ``diff_any #[e]
+    let (p, n, h) ← withLocalDeclD `x t fun x => do
+      let h ← diff (f.beta #[x])
+      let some (_, _, r) := (← instantiateMVars (← inferType h)).eq? | throwError "diff"
+      return (← mkLambdaFVars #[x] r.appFn!.appArg!.appArg!, ← mkLambdaFVars #[x] r.appArg!.appArg!, ← mkLambdaFVars #[x] h)
+    mkAppM ``diff_sum #[xs, f, p, n, h]
+  | _ => mkAppM ``diff_any #[e]
+def signedRelation (e : Expr) : Simp.SimpM Simp.Step := do
+  let go (t a b : Expr) (lem : Name) : Simp.SimpM Simp.Step := do
+    if !(← whnfR t).isConstOf ``Int then return .continue
+    let pf ← mkAppM lem #[← diff a, ← diff b]
+    let some (_, _, r) := (← instantiateMVars (← inferType pf)).eq? | return .continue
+    return .done { expr := r, proof? := some pf }
+  match e.getAppFnArgs with
+  | (``LE.le, #[t, _, a, b]) => go t a b ``diff_le
+  | (``LT.lt, #[t, _, a, b]) => go t a b ``diff_lt
+  | (``Eq, #[t, a, b]) => go t a b ``diff_eq
+  | _ => return .continue
+elab "signed_to_nat" : tactic => withMainContext do
+  let g ← getMainGoal
+  let t ← instantiateMVars (← g.getType)
+  if (t.find? (·.isConstOf ``Int)).isNone then return
+  let (r, _) ← Simp.main t (← Simp.mkContext) (methods := { post := signedRelation })
+  replaceMainGoal [← applySimpResultToTarget g t r]
+theorem sum_add {α : Type _} (l : List α) (f g : α → Nat) : (l.map fun x => f x + g x).sum = (l.map f).sum + (l.map g).sum := by
+  induction l with
+  | nil => rfl
+  | cons x l ih => simp only [List.map_cons, List.sum_cons, ih]; omega
+theorem sum_mul {α : Type _} (l : List α) (c : Nat) (f : α → Nat) : (l.map fun x => c * f x).sum = c * (l.map f).sum := by
+  induction l with
+  | nil => rfl
+  | cons x l ih => simp only [List.map_cons, List.sum_cons, ih, Nat.mul_add]
+theorem sum_mul' {α : Type _} (l : List α) (c : Nat) (f : α → Nat) : (l.map fun x => f x * c).sum = c * (l.map f).sum := by
+  simp only [Nat.mul_comm _ c, sum_mul]
+theorem sum_const {α : Type _} (l : List α) (c : Nat) : (l.map fun _ => c).sum = c * l.length := by
+  induction l with
+  | nil => rfl
+  | cons x l ih => simp only [List.map_cons, List.sum_cons, List.length_cons, ih, Nat.mul_add]; omega
+/-- Sums over a list as sums of products that no longer come apart: `sum (x * (a + c))` is `sum (x * a) + c * sum x`. -/
+elab "plain_sums" : tactic => do
+  let t ← withMainContext do instantiateMVars (← getMainTarget)
+  if (t.find? (·.isConstOf ``List.sum)).isNone then return
+  -- the program's constants first: matching `a * (b + c)` with a large one would count it down
+  evalTactic (← `(tactic| try simp only [closed64, closed8, Nat.reduceMul, Nat.reduceAdd, Nat.mul_zero, Nat.zero_mul, Nat.add_zero, Nat.zero_add]))
+  evalTactic (← `(tactic| try simp only [List.map_append, List.sum_append, List.map_cons, List.sum_cons, List.map_nil, List.sum_nil, List.map_map, Function.comp_def,
+    sum_add, sum_const, sum_mul, sum_mul', Nat.mul_add, Nat.add_mul, Nat.mul_zero, Nat.zero_mul, Nat.add_zero, Nat.zero_add]))
 macro "flatten_start " l:tactic : tactic => `(tactic| (
   try dsimp only
   intros
@@ -464,6 +543,8 @@ macro "flatten_start " l:tactic : tactic => `(tactic| (
   open_program
   try dsimp only
   one_spelling
+  signed_to_nat
+  plain_sums
   ($l:tactic)
   take_facts
   try first | apply Iff.trans (Has.eval (by has_rule) _) | apply (Has.eval (by has_rule) _).mpr
