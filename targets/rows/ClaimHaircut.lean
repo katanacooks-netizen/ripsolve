@@ -11,7 +11,7 @@ theorem single_winner_haircut_le {c num den : Nat} (hc : c ≤ den) (hnd : num �
 all of it when the pool covers every winner. The payment is what capital gains and what the pool loses. -/
 theorem claim_winner_haircut_le {lb posPnl num den pool totPnl dRes dCap cap slot pool' dRes' cap' dCap' totPnl' : UInt64}
     (h : (claimCompute ((lb, posPnl, num, den), (pool, totPnl, dRes, dCap, cap)) slot).eval = .ok (pool', dRes', cap', dCap', totPnl'))
-    (hden : den ≠ 0) (hc : posPnl ≤ den) (hnd : num ≤ den) :
+    (hc : posPnl ≤ den) (hnd : num ≤ den) :
     let paid := cap'.toNat - cap.toNat
     paid = pool.toNat - pool'.toNat ∧ posPnl.toNat - paid ≤ den.toNat - num.toNat ∧ paid ≤ posPnl.toNat ∧ (num = den → paid = posPnl.toNat) := by ripsolve
 end Percolator.Verify.ClaimHaircut

@@ -9,6 +9,7 @@ ripsolve PROGRAM import RULE.json OP MODULE   put a rule dumped from Lean in pla
 ripsolve PROGRAM diff RULE.json OP            is the dumped rule the same as op OP?
 ripsolve PROGRAM lean RULE.json OP            Lean proofs of every proved promise, on stdout
 ripsolve prove FILE.lean [OUT.lean]            prove every theorem that ends in `by ripsolve`; Lean checks it; one line each: ok, false (with inputs) or gap
+  ripsolve needed FILE.lean                      which hypotheses of those theorems can be dropped
   --more  uncapped output      --json  the JSON record";
 
 fn answer(d: &mut db::DB, q: &Value) -> parse::Res<(String, Value)> {
@@ -62,6 +63,7 @@ fn main() {
     });
     let _ = std::fs::create_dir_all(format!("{root}/.state"));
     if has("--serve") { if let Err(e) = serve(&root, &pos[0]) { eprintln!("{e}") } return; }
+    if pos.len() == 2 && pos[0] == "needed" { match arith::needed(&root, &pos[1]) { Ok(t) => println!("{t}"), Err(e) => { println!("error: {}", e.chars().take(600).collect::<String>()); std::process::exit(2) } } return; }
     if pos.len() >= 2 && pos[0] == "prove" {
         let out = pos.get(2).cloned().unwrap_or_else(|| pos[1].replacen("targets/", "gen/", 1).replace(".lean", if pos[1].contains("targets/") { ".lean" } else { ".proved.lean" }));
         match arith::prove(&root, &pos[1], &out) { Ok((t, ok)) => { println!("{t}"); std::process::exit(!ok as i32) } Err(e) => { println!("error: {}", e.chars().take(600).collect::<String>()); std::process::exit(2) } }

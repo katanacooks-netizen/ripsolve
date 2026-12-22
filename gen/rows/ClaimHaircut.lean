@@ -22,20 +22,20 @@ theorem single_winner_haircut_le {c num den : Nat} (hc : c ≤ den) (hnd : num �
 all of it when the pool covers every winner. The payment is what capital gains and what the pool loses. -/
 theorem claim_winner_haircut_le {lb posPnl num den pool totPnl dRes dCap cap slot pool' dRes' cap' dCap' totPnl' : UInt64}
     (h : (claimCompute ((lb, posPnl, num, den), (pool, totPnl, dRes, dCap, cap)) slot).eval = .ok (pool', dRes', cap', dCap', totPnl'))
-    (hden : den ≠ 0) (hc : posPnl ≤ den) (hnd : num ≤ den) :
+    (hc : posPnl ≤ den) (hnd : num ≤ den) :
     let paid := cap'.toNat - cap.toNat
     paid = pool.toNat - pool'.toNat ∧ posPnl.toNat - paid ≤ den.toNat - num.toNat ∧ paid ≤ posPnl.toNat ∧ (num = den → paid = posPnl.toNat) := by
   flatten
   have b_pool := pool.toNat_lt
   have s_s2 := Ripsolve.Flat.share_le ds1 ds2
-  have u_s2 := Ripsolve.Flat.share_all ds1 ds2
   have w_s2 := Ripsolve.Flat.share_loss ds1 ds2
-  have l_s3 : s3 = s2 := by keep g1 g3 ds3 g5 s_s2; closer
+  have z_s2 := Ripsolve.Flat.div_zero_of ds2
+  have l_s3 : s3 = s2 := by keep g2 ds3 g4 s_s2 z_s2; closer
   have l_x1 : x1.toNat = s2 := by keep dx1 l_s3; closer
-  have l_x2 : x2.toNat = s2 := by keep dx2 g1 g3 s_s2 l_x1; closer
+  have l_x2 : x2.toNat = s2 := by keep dx2 g2 s_s2 z_s2 l_x1; closer
   refine ⟨?_, ?_, ?_, ?_⟩
-  · keep ds4 ds6 g6 g8 g11 g13 b_pool; closer
-  · keep g2 g3 ds6 g8 g13 w_s2 l_x2; closer
-  · keep g3 ds6 g13 s_s2 l_x2; closer
-  · keep g1 ds6 g8 g13 u_s2 l_x2; closer
+  · keep ds4 ds6 g5 g7 g10 g12 b_pool; closer
+  · keep g1 g2 ds6 g7 g12 w_s2 l_x2; closer
+  · keep g2 ds6 g12 s_s2 l_x2; closer
+  · keep g1 ds6 g7 g12 s_s2 w_s2 l_x2; closer
 end Percolator.Verify.ClaimHaircut

@@ -553,3 +553,37 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
     say.push(format!("{:.0}s{}", t.elapsed().as_secs_f64(), if all { format!(", checked by Lean: {out}") } else { ", nothing written".into() }));
     Ok((say.join("\n"), all))
 }
+
+/// Which hypotheses (binders `(h.. : ..)`) can go: every theorem again, once without each, judged together.
+pub fn needed(root: &str, target: &str) -> Res<String> {
+    let src = std::fs::read_to_string(target).map_err(|e| e.to_string())?;
+    let (mut out, mut names, mut rest) = (String::new(), vec![], src.as_str());
+    while let Some(i) = rest.find("theorem ") {
+        let end = rest[i..].find("by ripsolve").ok_or("a theorem without `by ripsolve`")? + i + 11;
+        let (head, thm) = (&rest[..i], &rest[i..end]);
+        if out.is_empty() { out.push_str(head.rfind("/--").map_or(head, |k| &head[..k])) }
+        let who = thm[8..].split_whitespace().next().unwrap();
+        let (mut depth, mut from) = (0, 0);
+        for (k, c) in thm.char_indices() {
+            if "([{".contains(c) { if depth == 0 { from = k } depth += 1; }
+            if ")]}".contains(c) {
+                depth -= 1;
+                if depth == 0 && (thm[from..].starts_with("(h") || thm[from..].starts_with("(_h")) {
+                    let h = thm[from + 1..k].split(':').next().unwrap().trim();
+                    out.push_str(&format!("{}{}\n", thm[..from].replacen(who, &format!("{who}_without_{h}"), 1), &thm[k + 1..]));
+                    names.push((format!("{who}_without_{h}"), who, h));
+                }
+            }
+            if depth == 0 && c == ':' { break; }
+        }
+        rest = &rest[end..];
+    }
+    if names.is_empty() { return Ok("no hypotheses".into()); }
+    out.push_str(rest);
+    let file = format!("{root}/.state/gen/{}.needed.lean", std::path::Path::new(target).file_stem().unwrap().to_str().unwrap());
+    std::fs::write(&file, out).map_err(|e| e.to_string())?;
+    let (t, _) = prove(root, &file, &format!("{file}.out"))?;
+    if t.starts_with("invalid") { return Err(t); }
+    let idle: Vec<String> = names.iter().filter(|n| t.lines().any(|l| l.starts_with(&format!("ok {} ", n.0)))).map(|n| format!("{} of {}", n.2, n.1)).collect();
+    Ok(if idle.is_empty() { "every hypothesis is needed, or the tool cannot do without it".into() } else { format!("not needed: {}", idle.join(", ")) })
+}
