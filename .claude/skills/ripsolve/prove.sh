@@ -18,12 +18,20 @@ lib=$project/.lake/build/lib/lean
 [ -f "$lib/$helper.olean" ] || { echo "helper not compiled in $project. Copy $root/lean/$helper.lean to $helper.lean there if it is missing, then: lake build Percolator.Verify.Ripsolve"; exit 2; }
 for p in "$project"/.lake/packages/*/.lake/build/lib/lean; do [ -d "$p" ] && lib=$lib:$p; done
 export LIB=$lib
-cd "$root" && mkdir -p .state/gen
-# one run at a time per clone: the runs share .state/gen
-exec 9> .state/prove.lock; flock 9
-key="$LIB $(stat -c %Y "$project/.lake/build/lib/lean/$helper.olean" lean/RipsolveDump.lean | tr '\n' ' ')"
-if [ "$(cat .state/gen/key 2>/dev/null)" != "$key" ]; then
-  r=$(sh lean/gen.sh lean/RipsolveDump.lean RipsolveDump.olean); case $r in *"rc=0"*) echo "$key" > .state/gen/key;; *) echo "$r"; exit 2;; esac
+cd "$root" && mkdir -p .state
+# Runs in one clone go side by side. They share only the dump module, built once per key (libraries, helper and dump
+# source) into a directory of its own and renamed into place whole; the lock is held for that check and build alone.
+key="$LIB $(stat -c %Y "$project/.lake/build/lib/lean/$helper.olean") $(sha256sum < lean/RipsolveDump.lean)"
+dump=$root/.state/dump/$(printf %s "$key" | sha256sum | cut -c1-16)
+if [ ! -f "$dump/RipsolveDump.olean" ]; then
+  (
+    flock 9
+    [ -f "$dump/RipsolveDump.olean" ] && exit 0
+    mkdir -p "$dump"
+    r=$(GEN=$dump OUT=$dump/part.$$ sh lean/gen.sh lean/RipsolveDump.lean RipsolveDump.olean)
+    case $r in *"rc=0"*) mv "$dump/part.$$" "$dump/RipsolveDump.olean";; *) echo "$r"; exit 2;; esac
+  ) 9> .state/prove.lock
 fi
+export RIPSOLVE_DUMP_DIR=$dump
 [ $mode = needed ] && exec target/release/ripsolve needed "$file"
 exec target/release/ripsolve prove "$file" "$out"
