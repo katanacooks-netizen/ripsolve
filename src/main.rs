@@ -1,5 +1,5 @@
 //! ripsolve: a daemon with one loaded program, and a thin client.
-mod db; mod ir; mod lean; mod parse; mod search; mod smt; mod templates; mod text; mod vc;
+mod arith; mod db; mod ir; mod lean; mod parse; mod search; mod smt; mod templates; mod text; mod vc;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -8,6 +8,7 @@ const USAGE: &str = "ripsolve PROGRAM open | why NODE | feed 'name: expr' ... (o
 ripsolve PROGRAM import RULE.json OP MODULE   put a rule dumped from Lean in place of op OP
 ripsolve PROGRAM diff RULE.json OP            is the dumped rule the same as op OP?
 ripsolve PROGRAM lean RULE.json OP            Lean proofs of every proved promise, on stdout
+ripsolve prove FILE.lean [OUT.lean]            prove every theorem that ends in `by ripsolve`; Lean checks it; one line each: ok, false (with inputs) or gap
   --more  uncapped output      --json  the JSON record";
 
 fn answer(d: &mut db::DB, q: &Value) -> parse::Res<(String, Value)> {
@@ -61,6 +62,10 @@ fn main() {
     });
     let _ = std::fs::create_dir_all(format!("{root}/.state"));
     if has("--serve") { if let Err(e) = serve(&root, &pos[0]) { eprintln!("{e}") } return; }
+    if pos.len() >= 2 && pos[0] == "prove" {
+        let out = pos.get(2).cloned().unwrap_or_else(|| pos[1].replacen("targets/", "gen/", 1).replace(".lean", if pos[1].contains("targets/") { ".lean" } else { ".proved.lean" }));
+        match arith::prove(&root, &pos[1], &out) { Ok((t, ok)) => { println!("{t}"); std::process::exit(!ok as i32) } Err(e) => { println!("error: {}", e.chars().take(600).collect::<String>()); std::process::exit(2) } }
+    }
     if pos.len() >= 2 && ["import", "diff", "lean"].contains(&pos[1].as_str()) {
         match lean::command(&root, &pos) { Ok(t) => println!("{t}"), Err(e) => { eprintln!("error: {e}"); std::process::exit(1) } }
         return;
