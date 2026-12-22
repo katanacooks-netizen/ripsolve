@@ -477,12 +477,26 @@ fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str) -> Res<V
     let ind = |s: &str, n: usize| s.lines().map(|l| format!("{}{l}", " ".repeat(n))).collect::<Vec<_>>().join("\n");
     let mut o = ind(&body.join("\n"), 2);
     if g.iff { o.push_str("\n  constructor"); for x in &parts { let x = ind(x, 4); o.push_str(&format!("\n  · {}", x.trim_start())) } } else { o.push('\n'); o.push_str(&ind(&parts[0], 2)) }
-    let _ = std::fs::write(&file, &o);
+    // other runs read the cache: a script appears whole or not at all
+    let part = format!("{file}.{}", std::process::id());
+    let _ = std::fs::write(&part, &o).and_then(|()| std::fs::rename(&part, &file));
     Ok(Verdict::Script(o))
 }
 
+/// Scratch files of one run. `RIPSOLVE_DUMP_DIR` is a directory with `RipsolveDump.olean`, shared and only read here.
+struct Scratch(std::path::PathBuf);
+impl Scratch {
+    fn new(root: &str) -> Res<Scratch> {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::path::PathBuf::from(format!("{root}/.state/run/{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok(Scratch(dir))
+    }
+}
+impl Drop for Scratch { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 fn lean_run(root: &str, file: &str) -> Res<String> {
-    let r = std::process::Command::new("sh").arg(format!("{root}/lean/gen.sh")).arg(file).env("N", "1000000").env("W", "100000000").output().map_err(|e| e.to_string())?;
+    let dump = std::env::var("RIPSOLVE_DUMP_DIR").unwrap_or_else(|_| format!("{root}/.state/gen"));
+    let r = std::process::Command::new("sh").arg(format!("{root}/lean/gen.sh")).arg(file).env("GEN", dump).env("N", "1000000").env("W", "100000000").output().map_err(|e| e.to_string())?;
     Ok(String::from_utf8_lossy(&r.stdout).into_owned())
 }
 /// Replace every `by ripsolve` in `target`, let Lean check the result, and say one thing per theorem. True if all are proved.
@@ -493,11 +507,12 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
     let at = at + src[at..].find('\n').ok_or("empty file")? + 1;
     let src = format!("{}set_option maxHeartbeats 4000000\nset_option autoImplicit false\n{}", &src[..at], &src[at..]);
     let mark = "by ripsolve";
-    let _ = std::fs::create_dir_all(format!("{root}/.state/gen"));
+    let scratch = Scratch::new(root)?;
+    let dir = scratch.0.display();
     let cache = format!("{root}/.state/scripts");
     let _ = std::fs::create_dir_all(&cache);
     let stem = std::path::Path::new(target).file_stem().unwrap().to_str().unwrap().to_string();
-    let probe = format!("{root}/.state/gen/{stem}.probe.lean");
+    let probe = format!("{dir}/{stem}.probe.lean");
     std::fs::write(&probe, src.replacen("import ", "import RipsolveDump\nimport ", 1).replace(mark, "by\n  flatten_with tell_leaves\n  flat_dump\n  sorry")).map_err(|e| e.to_string())?;
     let t = std::time::Instant::now();
     let txt = lean_run(root, &probe)?;
@@ -538,7 +553,7 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
     for s in spans.iter_mut() { *s = (s.0 + 2, s.1 + 2) }
     // axioms of each theorem, for the check only
     let ns = src.lines().find_map(|l| l.strip_prefix("namespace ")).map(|n| format!("{}.", n.trim())).unwrap_or_default();
-    let done = format!("{root}/.state/gen/{stem}.check.lean");
+    let done = format!("{dir}/{stem}.check.lean");
     std::fs::write(&done, format!("{o}\n{}", names.iter().map(|n| format!("#print axioms {ns}{n}\n")).collect::<String>())).map_err(|e| e.to_string())?;
     let txt = lean_run(root, &done)?;
     for (i, who) in names.iter().enumerate() {

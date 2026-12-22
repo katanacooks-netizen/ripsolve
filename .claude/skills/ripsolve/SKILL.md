@@ -62,6 +62,6 @@ On a gap, try in this order, at most three times:
 
 - **Can:** `UInt64`, `UInt8`, `Bool` and `Nat` with `+ - * / %`, min, max, comparisons, if-then-else, `∧ ∨ ¬ → ↔`, lean-svm `Scalar` computations (`.eval = .ok …`), products and rounded division.
 - **Cannot:** induction, lists, sums and traces of many transactions, statements about account bytes or whole transactions, `∃`. For some claims with products of three or more unknowns it reports a gap.
-- Typical time is 3 to 15 seconds, and one to two minutes for a large computation. Runs in the same clone wait for each other, so put related theorems in one file.
+- Typical time is 3 to 15 seconds, and one to two minutes for a large computation. Runs can go side by side, also in one clone and on the same file (give each its own `OUT`). The theorems of one file are checked together, so put related ones in one file.
 
 The other commands (`ripsolve PROGRAM feed …`) search for invariants over hand-copied rules in `programs/*.lp`. They are experimental and their answers are not Lean proofs.
