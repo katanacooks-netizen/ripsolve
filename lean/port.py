@@ -4,7 +4,7 @@ port.py PROJECT REV FILE MODULE DIR HANDLER..   one test file per handler: the n
 port.py --helpers DIR                           what the old texts reach and what of it changed since REV; test files for that, names printed
 port.py --collect DIR OUT HANDLER..             answers, and OUT with the proofs that were found"""
 import json, os, re, struct, subprocess, sys
-OPTIONS = ['set_option linter.unusedSimpArgs false', 'set_option maxRecDepth 8000', 'set_option maxHeartbeats 1000000']
+OPTIONS = ['set_option linter.unusedSimpArgs false', 'set_option maxRecDepth 8000', 'set_option maxHeartbeats 4000000']
 HELPERS = re.search(r'-- helpers.*?\n(.*?)-- end of helpers', open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'PortEq.lean')).read(), re.S)[1].replace('\ntheorem', '\nprivate theorem').replace('theorem ', 'private theorem ', 1).strip()
 
 
@@ -55,6 +55,15 @@ class File:
             m = re.match(DECL, text); space = '.'.join(s for s in spaces if s)
             name = m[3] if m else ''
             text = re.sub(r'\b(private|protected) ', '', text[:m.start(2)]) + text[m.start(2):] if m else text
+            # for the comparison: line by line with the indentation, since `f a` and `b` below it are not `f a b`; `;` is a line break
+            shape, base = [], None
+            for l in code[i:e]:
+                l = re.sub(r'^(\s*)(@\[[^\]]*\]\s*)+', r'\1', l)
+                if base is None: l = re.sub(r'\b(private|protected) ', '', l)
+                if not l.strip(): continue
+                ind = len(l) - len(l.lstrip()); base = ind if base is None else base
+                shape += [' ' * (ind - base) + ' '.join(x.split()) for x in re.split(r'(?<!<);(?!>)', l) if x.strip()]
+            text = '\n'.join(shape)
             self.all.append(dict(line=i + 1, end=e, space=space, name=(space + '.' + name if space else name) if name else '', kind=m[2] if m else 'syntax' if re.match(SYNTAX, text) else '',
                                  text=' '.join(variables[-1] + [text])))
     def at(self, line):
@@ -137,8 +146,10 @@ def test_file(out, i, module, f, c, args_of):
     thm[-1] += f') : {sig[3]}) := by'
     if sig[3].startswith('SolanaM') and rest == 'do' and sig[3] == 'SolanaM Unit': thm[1] = thm[1].replace(' = ((do', ' = (do'); thm[-1] = thm[-1].replace(') : SolanaM Unit) := by', ') := by')
     top = [f'import {module}', 'import LeanSVM.Verify.Query', f'namespace {c["space"]}', *dict.fromkeys(f.opens()), *OPTIONS]
+    # during the search only the time limit counts; the finished proof has to meet the one in OPTIONS
+    search = [l.replace('4000000', '0') if 'maxHeartbeats' in l else l for l in top]
     open(f'{out}/{i}.thm', 'w').write('\n'.join(thm))
-    open(f'{out}/{i}.lean', 'w').write('\n'.join(['import PortEq', *top, *thm, '  port_eq', f'end {c["space"]}', '']))
+    open(f'{out}/{i}.lean', 'w').write('\n'.join(['import PortEq', *search, *thm, '  port_eq', f'end {c["space"]}', '']))
     open(f'{out}/{i}.top', 'w').write('\n'.join(top)); open(f'{out}/{i}.space', 'w').write(c['space'])
     return True
 
@@ -218,13 +229,8 @@ def collect(d, out, *names):
     s = json.load(open(f'{d}/state')); proofs, said = {}, {}
     for n in s['done']:
         rc, text = int(read(n + '.rc')), read(n + '.out')
-        if rc == 0 and 'SCRIPT\n' in text and s['done'][n] is not None:
-            script = re.split(r'SCRIPT\n', text)[1].strip().split('\n')
-            joined = []   # Lean may break a long line of its own message
-            for l in script:
-                if re.match(r'(simp only|dsimp only|with_reducible|first \| rfl|\(funext)', l): joined.append(l.strip())
-                else: joined[-1] += ' ' + l.strip()
-            proofs[n] = read(n + '.thm') + '\n' + '\n'.join('  ' + l for l in joined)
+        if rc == 0 and os.path.exists(f'{d}/{n}.script') and s['done'][n] is not None:
+            proofs[n] = read(n + '.thm') + '\n' + ''.join('  ' + l + '\n' for l in read(n + '.script').rstrip().split('\n')).rstrip()
         elif rc == 124: said[n] = 'out of time'
         elif m := re.search(r'[Uu]nknown (?:identifier|constant) `([^`]*)`', text): said[n] = f'helper {m[1]} is gone since REV, or private'
         else:

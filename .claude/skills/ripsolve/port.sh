@@ -11,16 +11,19 @@ lib=$project/.lake/build/lib/lean; module=$(echo "${file%.lean}" | tr / .)
 [ -f "$lib/${file%.lean}.olean" ] || { echo "not compiled: lake build $module"; exit 2; }
 built=$(stat -c %Y%s "$lib/${file%.lean}.olean")
 LEAN=$(cd "$project" && elan which lean) || exit 2
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d)
+# every Lean run of this call ends with it: `timeout` passes the signal on to its own process group
+clean() { trap - EXIT; for p in $(cat "$tmp"/*.pid 2>/dev/null); do tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -qF "$tmp" && kill -TERM "$p"; done; rm -rf "$tmp"; }
+trap clean EXIT; trap 'clean; exit 130' INT TERM HUP
 export LEAN_PATH=$tmp:$lib; for p in "$project"/.lake/packages/*/.lake/build/lib/lean; do LEAN_PATH=$LEAN_PATH:$p; done
-run() { timeout "$1" systemd-run --user --scope -q -p MemoryMax=12G nice "$LEAN" -j1 "${@:2}"; }
-(cd "$root/lean" && run 100 -o "$tmp/PortEq.olean" PortEq.lean) || exit 2
+run() { local t=$1 pid; shift; timeout -k 5 "$t" systemd-run --user --scope -q -p MemoryMax=12G nice "$LEAN" -j1 "$@" & pid=$!; echo $pid > "$tmp/$pid.pid"; wait $pid; local rc=$?; rm -f "$tmp/$pid.pid"; return $rc; }
+(cd "$root/lean" && run 100 -o "$tmp/PortEq.olean" PortEq.lean) & wait $! || exit 2
 touch "$tmp/start"
 python3 "$root/lean/port.py" "$project" "$rev" "$file" "$module" "$tmp" "$@" || exit 2
 # the handlers, then every definition they reach that is not what it was at REV, and so on
 todo=("$@")
 while [ ${#todo[@]} -gt 0 ]; do
-  for h in "${todo[@]}"; do ( PORT_USES="$tmp/$h.uses" run "${T:-300}" "$tmp/$h.lean" > "$tmp/$h.out" 2>&1; echo $? > "$tmp/$h.rc" ) & while [ "$(jobs -rp | wc -l)" -ge 4 ]; do wait -n; done; done; wait
+  for h in "${todo[@]}"; do ( trap - EXIT INT TERM HUP; export PORT_USES="$tmp/$h.uses" PORT_SCRIPT="$tmp/$h.script"; run "${T:-300}" "$tmp/$h.lean" > "$tmp/$h.out" 2>&1; echo $? > "$tmp/$h.rc" ) & while [ "$(jobs -rp | wc -l)" -ge 4 ]; do wait -n; done; done; wait
   python3 "$root/lean/port.py" --helpers "$tmp" > "$tmp/next" || exit 2
   mapfile -t todo < <(grep . "$tmp/next")
 done

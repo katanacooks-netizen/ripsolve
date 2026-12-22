@@ -64,6 +64,65 @@ theorem both_call {m : SolanaM α} {f g : α → SolanaM β} (h : ∀ a t, f a t
   cases m s
   · exact h _ _
   · rfl
+theorem both_ite_call {c : Prop} [Decidable c] {a b a' b' : SolanaM α} {f g : α → SolanaM β} (h : c → a s = a' s) (h' : ¬ c → b s = b' s)
+    (r : ∀ x t, f x t = g x t) : ((if c then a else b) >>= f) s = ((if c then a' else b') >>= g) s := by
+  change SolanaM.bind _ f s = SolanaM.bind _ g s
+  have e : (if c then a else b) s = (if c then a' else b') s := by
+    split
+    · exact h ‹_›
+    · exact h' ‹_›
+  unfold SolanaM.bind
+  rw [e]
+  cases (if c then a' else b') s
+  · exact r _ _
+  · rfl
+theorem left_ite_call {c : Prop} [Decidable c] {a b : SolanaM α} {f : α → SolanaM β} {z : SvmStep β} (h : c → (a >>= f) s = z) (h' : ¬ c → (b >>= f) s = z) :
+    ((if c then a else b) >>= f) s = z := by
+  split
+  · exact h ‹_›
+  · exact h' ‹_›
+theorem right_ite_call {c : Prop} [Decidable c] {a b : SolanaM α} {f : α → SolanaM β} {z : SvmStep β} (h : c → z = (a >>= f) s) (h' : ¬ c → z = (b >>= f) s) :
+    z = ((if c then a else b) >>= f) s := (left_ite_call (fun q => (h q).symm) fun q => (h' q).symm).symm
+variable {z : SvmStep β}
+theorem to_left {x y : SvmStep β} (e : x = y) (g : y = z) : x = z := e.trans g
+theorem to_right {x y : SvmStep β} (e : x = y) (g : z = y) : z = x := g.trans e.symm
+theorem run_assoc {γ : Type} {m : SolanaM γ} {f : γ → SolanaM α} {g : α → SolanaM β} : ((m >>= f) >>= g) s = (m >>= fun x => f x >>= g) s := by
+  change SolanaM.bind (SolanaM.bind m f) g s = SolanaM.bind m (fun x => SolanaM.bind (f x) g) s
+  unfold SolanaM.bind
+  cases m s
+  all_goals rfl
+theorem run_pure {a : α} {f : α → SolanaM β} : ((pure a : SolanaM α) >>= f) s = f a s := rfl
+theorem run_fail {f : α → SolanaM β} : ((SolanaM.fail e : SolanaM α) >>= f) s = .err e s := rfl
+theorem last_fail : (SolanaM.fail e : SolanaM β) s = .err e s := rfl
+theorem last_check {c : Bool} : SolanaM.require c e s = if c = true then .ok () s else .err e s := by
+  cases c
+  all_goals rfl
+theorem last_u8 : loadU8 p o s = .ok (s.readU8 (p + o)) s := rfl
+theorem last_u16 : loadU16 p o s = .ok (s.readU16 (p + o)) s := rfl
+theorem last_u32 : loadU32 p o s = .ok (s.readU32 (p + o)) s := rfl
+theorem last_u64 : loadU64 p o s = .ok (s.readU64 (p + o)) s := rfl
+theorem check_and {a b : Bool} {f : Unit → SolanaM β} : (SolanaM.require (a && b) e >>= f) s = (SolanaM.require a e >>= fun _ => SolanaM.require b e >>= f) s := by
+  cases a
+  all_goals cases b
+  all_goals rfl
+theorem check_prop {c : Prop} {d : Decidable c} {f : Unit → SolanaM β} : (SolanaM.require (@decide c d) e >>= f) s = @ite _ c d (f () s) (.err e s) := by
+  cases d
+  all_goals rfl
+theorem head_is {m m' : SolanaM α} {f : α → SolanaM β} (e : m = m') : (m >>= f) s = (m' >>= f) s := by rw [e]
+theorem last_is {m m' : SolanaM β} (e : m = m') : m s = m' s := by rw [e]
+theorem ite_is {c c' : Prop} {d : Decidable c} {x y : SvmStep β} (e : c = c') : @ite _ c d x y = @ite _ c' (e ▸ d) x y := by subst e; rfl
+theorem if_yes {c : Prop} {d : Decidable c} {x y : SvmStep β} (h : c) : @ite _ c d x y = x := ite_eq_left h
+theorem if_no {c : Prop} {d : Decidable c} {x y : SvmStep β} (h : ¬ c) : @ite _ c d x y = y := ite_eq_right h
+theorem step_if {c : Prop} {d d' : Decidable c} {x y x' y' : SvmStep β} (h : c → x = x') (g : ¬ c → y = y') : @ite _ c d x y = @ite _ c d' x' y' := by
+  by_cases q : c
+  · rw [if_yes q, if_yes q]; exact h q
+  · rw [if_no q, if_no q]; exact g q
+theorem first_then {p q : Prop} (a : p) (b : p → q) : q := b a
+theorem meet_ll (P : Prop) {q : Prop} (a : P) (b : P → q) : q := b a
+theorem meet_bl {γ : Type} (P : (α → SolanaM γ) → Prop) {m : SolanaM α} {f : α → SolanaM γ} {z : SvmStep γ} (a : P f) (b : P f → (m >>= f) s = z) : (m >>= f) s = z := b a
+theorem meet_lb {γ : Type} (P : (α → SolanaM γ) → Prop) {m : SolanaM α} {f : α → SolanaM γ} {z : SvmStep γ} (a : P f) (b : P f → z = (m >>= f) s) : z = (m >>= f) s := b a
+theorem meet_bb {γ : Type} (P : (α → SolanaM γ) → (β → SolanaM γ) → Prop) {m : SolanaM α} {f : α → SolanaM γ} {n : SolanaM β} {g : β → SolanaM γ}
+    (a : P f g) (b : P f g → (m >>= f) s = (n >>= g) s) : (m >>= f) s = (n >>= g) s := b a
 end Run
 -- end of helpers
 
@@ -104,14 +163,286 @@ def slotLemmas : Array Name := (#[(2, `slot2), (3, `slot3), (4, `slot4), (5, `sl
 
 def baseLemmas : Array Name := #[`LeanSVM.Verify.Query.run_bind, `LeanSVM.Verify.Query.run_pure, `LeanSVM.Verify.Query.check,
       `LeanSVM.Verify.Query.same, `LeanSVM.Verify.Query.Key.ptr, `LeanSVM.Verify.Query.size, `LeanSVM.Verify.Query.writable, `LeanSVM.Verify.Query.signer,
-      `LeanSVM.Verify.Query.tag, `LeanSVM.Verify.Query.word, `LeanSVM.Verify.Query.byte, ``Fin.val_ofNat, ``Fin.val_zero, ``Fin.val_one, ``bind_assoc, ``pure_bind, ``ite_bind_eq, ``bind_done_eq, ``ge_zero_eq, ``ge_ofNat_zero_eq, ``decide_true, ``require_true_eq,
+      `LeanSVM.Verify.Query.tag, `LeanSVM.Verify.Query.word, `LeanSVM.Verify.Query.byte, ``Fin.val_ofNat, ``Fin.val_zero, ``Fin.val_one, ``bind_assoc, ``pure_bind, ``bind_done_eq, ``ge_zero_eq, ``ge_ofNat_zero_eq, ``decide_true, ``require_true_eq,
       `LeanSVM.Verify.DslEvent.verifiedBody, `LeanSVM.Writes.nil, `LeanSVM.Verify.DslBranch.condWrites, `LeanSVM.Verify.DslBranch.whenWrites, `LeanSVM.Verify.DslBranch.appendWrites] ++ slotLemmas
-def baseText (all : Array Name) : String := ", ".intercalate (all.map toString).toList
+def baseText (all : Array Name) : String := ", ".intercalate (all.map fun n => if n.getRoot == `PortEq then "@" ++ n.getString! else toString n).toList
 
-/-- Both sides state by state; `w` stands before the names of the helpers. -/
-def byState (w : String) : String :=
-  let run := "simp only [" ++ ", ".intercalate ((["u", "put", "last", "raw", "rawput", "rawlast"].flatMap (fun k => ["8", "16", "32", "64"].map ("run_" ++ k ++ ·)) ++ ["run_check", "run_ite", "run_done", "and_ite"]).map (w ++ ·) ++ ["Bool.and_eq_true", "decide_eq_true_eq"]) ++ "]"
-  s!"(funext s; {run}; repeat' first | with_reducible rfl | refine {w}left_if (by assumption) ?_ | refine {w}right_if (by assumption) ?_ | refine {w}both_if (fun _ => ?_) (fun _ => ?_) | (refine {w}both_call (fun _ _ => ?_); try {run}))"
+/-! ### Both versions, action by action -/
+
+/-- One side of the goal: a computation applied to a state. -/
+inductive View where
+  | bind (m : Expr)             -- `(m >>= f) s`
+  | last (m : Expr)             -- `m s`
+  | cond (c : Expr)             -- `if c then x else y`, both sides steps
+  | done
+  | wait                        -- a continuation that the other side has not reached
+def view (e : Expr) : MetaM View := do
+  let e ← whnfCore e
+  match e.getAppFnArgs with
+  | (``Bind.bind, #[_, _, _, _, m, _, _]) => return .bind (← whnfCore m)
+  | (``ite, #[_, c, _, _, _]) => return .cond c
+  | (``LeanSVM.SvmStep.ok, _) | (``LeanSVM.SvmStep.err, _) => return .done
+  | _ => match e with
+    | .app m _ => return .last (← whnfCore m)
+    | _ => return .done
+
+/-- Lemmas that run one action, by its name: before other actions, and as the last one. -/
+def runs : Name → Option (String × String)
+  | ``LeanSVM.loadU8 => some ("run_u8", "last_u8") | ``LeanSVM.loadU16 => some ("run_u16", "last_u16")
+  | ``LeanSVM.loadU32 => some ("run_u32", "last_u32") | ``LeanSVM.loadU64 => some ("run_u64", "last_u64")
+  | ``LeanSVM.rawLoadU8 => some ("run_raw8", "") | ``LeanSVM.rawLoadU16 => some ("run_raw16", "")
+  | ``LeanSVM.rawLoadU32 => some ("run_raw32", "") | ``LeanSVM.rawLoadU64 => some ("run_raw64", "")
+  | ``LeanSVM.storeU8 => some ("run_put8", "run_last8") | ``LeanSVM.storeU16 => some ("run_put16", "run_last16")
+  | ``LeanSVM.storeU32 => some ("run_put32", "run_last32") | ``LeanSVM.storeU64 => some ("run_put64", "run_last64")
+  | ``LeanSVM.rawStoreU8 => some ("run_rawput8", "run_rawlast8") | ``LeanSVM.rawStoreU16 => some ("run_rawput16", "run_rawlast16")
+  | ``LeanSVM.rawStoreU32 => some ("run_rawput32", "run_rawlast32") | ``LeanSVM.rawStoreU64 => some ("run_rawput64", "run_rawlast64")
+  | ``LeanSVM.SolanaM.fail => some ("run_fail", "last_fail")
+  | ``Pure.pure | ``LeanSVM.SolanaM.pure => some ("run_pure", "run_done")
+  | ``Bind.bind => some ("run_assoc", "")
+  | _ => none
+
+/-- A tactic given as text, so that what runs here is what the finished file says; `@` stands before the names of the helpers. -/
+def play (t : String) : TacticM Bool := do
+  match Parser.runParserCategory (← getEnv) `tactic (t.replace "@" "PortEq.") with
+  | .error e => throwError "{e}\n{t}"
+  | .ok t => return (← observing? (evalTactic t)).isSome
+
+/-- What to open in an action: the names in front, all that only this side mentions, or the function whatever the other side says. -/
+inductive Open where | front | all | name
+/-- The function in front; for a field of a structure also what the structure is. -/
+partial def fronts (e : Expr) : MetaM (List Name) := do
+  let some n := e.getAppFn.constName? | return []
+  let some i ← getProjectionFnInfo? n | return [n]
+  let some a := e.getAppArgs[i.numParams]? | return []
+  fronts (← whnfCore a)
+
+structure Walk where
+  base : String
+  lines : IO.Ref (Array String)
+  left : IO.Ref Nat              -- steps that may still be made
+  again : IO.Ref Nat             -- continuations that may still be compared in place, once per use
+  same : IO.Ref (List (String × Nat)) -- continuations already compared, with their number of arguments
+  names : IO.Ref Nat             -- names given to shared continuations
+def Walk.say (w : Walk) (depth : Nat) (t : String) : TacticM Unit := w.lines.modify (·.push ("".pushn ' ' (2 * depth) ++ t.replace "@" "PortEq."))
+def Walk.does (w : Walk) (depth : Nat) (t : String) : TacticM Bool := do
+  if let some f ← IO.getEnv "PORT_TIMES" then (← IO.FS.Handle.mk f .append).putStr s!"{← IO.monoMsNow} "
+  let t0 ← IO.monoMsNow
+  let ok ← play t
+  if let some f ← IO.getEnv "PORT_TIMES" then
+    (← IO.FS.Handle.mk f .append).putStrLn s!"{(← IO.monoMsNow) - t0} ms {if ok then "" else "(no) "}{(t.replace "\n" " ").take 230}"
+  if ok then w.say depth t; return true else return false
+
+/-- A continuation takes some values and is a program; the types of the values. -/
+def jump? (type : Expr) : MetaM (Option (Array Expr)) := forallTelescope type fun xs b => do
+  if b.isAppOf ``LeanSVM.SolanaM then return some (← xs.mapM fun x => (inferType x : MetaM Expr)) else return none
+/-- The `have x := v; ..` in front, if there is one: is it a continuation, and how many of the same sort follow each other? -/
+partial def lets (e : Expr) : MetaM (Option (Bool × Nat)) := do
+  let f := e.getAppFn.consumeMData
+  if f.isLet then
+    let some k := kind f | return none
+    return some (k, count k f)
+  if f.isConstOf ``Bind.bind && e.getAppNumArgs > 5 then lets (e.getArg! 4) else return none
+where
+  kind : Expr → Option Bool
+    | .letE _ t _ _ _ => some (isJump t)
+    | _ => none
+  isJump : Expr → Bool
+    | .forallE _ _ b _ => isJump b
+    | .mdata _ b => isJump b
+    | t => t.isAppOf ``LeanSVM.SolanaM
+  count (k : Bool) : Expr → Nat
+    | .letE _ t _ b _ => if isJump t == k then 1 + count k b else 0
+    | .mdata _ b => count k b
+    | _ => 0
+def Walk.must (w : Walk) (depth : Nat) (t : String) : TacticM Unit := do unless ← w.does depth t do throwError "port_eq: the step fails: {t}"
+
+mutual
+/-- Lean writes what follows an `if` once, as `have jp := fun .. => ..`. Both versions of it are compared once and are one name afterwards. -/
+partial def Walk.shared (w : Walk) (depth : Nat) (jumps : Bool) : TacticM Unit := do
+  let mut sides : Array (Array (String × Array Expr)) := #[]
+  for left in [true, false] do
+    let some (_, l, r) := (← instantiateMVars (← (← getMainGoal).getType)).eq? | throwError "port_eq: not an equation"
+    let some (kind, count) ← lets (if left then l else r) | sides := sides.push #[]; continue
+    if kind != jumps then sides := sides.push #[]; continue
+    let k ← w.names.get
+    w.names.set (k + count)
+    let ns := (List.range count).map fun i => s!"j{k + i}"
+    -- only the ones in front, and on the side that stands left
+    unless left do w.must depth "refine Eq.symm ?_"
+    w.must depth s!"extract_lets +onlyGivenNames -merge {" ".intercalate ns}"
+    unless left do w.must depth "refine Eq.symm ?_"
+    let (value, jumps) ← (← getMainGoal).withContext do
+      let mut value := #[]; let mut jumps := #[]
+      for d in (← getLCtx) do
+        let n := d.userName.toString
+        if !ns.contains n then continue
+        -- a continuation takes some values and is a program; anything else is a value
+        let args ← jump? d.type
+        match args with
+        | some a => jumps := jumps.push (n, a)
+        | none => value := value.push n
+      return (value, jumps)
+    for n in value do w.must depth s!"subst {n}"
+    sides := sides.push jumps
+  let left := sides[0]!; let right := sides[1]!
+  let isBind (e : Expr) : Bool := e.isAppOf ``Bind.bind && e.getAppNumArgs > 5
+  let goalBinds : TacticM (Bool × Bool) := do
+    let some (_, l, r) := (← instantiateMVars (← (← getMainGoal).getType)).eq? | return (false, false)
+    return (isBind l, isBind r)
+  let mut rest : Array (String × Array Expr) := right
+  for (n, args) in left do
+    let some i := rest.findIdx? (fun (_, args') => args' == args) | w.must depth s!"subst {n}"
+    let m := rest[i]!.1
+    rest := rest.eraseIdx! i
+    let (bl, br) ← goalBinds
+    let at_ ← saveState; let lines ← w.lines.get; let known ← w.same.get
+    let xs := " ".intercalate ((List.range args.size).map (s!"x{·}"))
+    let call (j : String) (k : String) (b : Bool) := if b then s!"(({j} {xs} : LeanSVM.SolanaM _) >>= {k}) t" else s!"{j} {xs} t"
+    let fs := (if bl then ["f"] else []) ++ (if br then ["g"] else [])
+    let P := (if fs.isEmpty then "" else s!"fun {" ".intercalate fs} => ") ++ s!"∀ {xs} t, {call n "f" bl} = {call m "g" br}"
+    try
+      w.must depth s!"refine @meet_{if bl then "b" else "l"}{if br then "b" else "l"} ({P}) ?_ (fun same_{n} => ?_)"
+      let [a, b] ← getGoals | throwError "port_eq: two goals"
+      setGoals [a]
+      w.say depth "·"
+      w.must (depth + 1) s!"intro {" ".intercalate (List.replicate (args.size + 1) "_")}"
+      w.must (depth + 1) s!"simp -zeta only [{n}, {m}]"
+      w.go (depth + 1)
+      setGoals [b]
+      w.must depth s!"clear_value {n} {m}"
+      w.same.set ((n, args.size) :: known)
+    catch e =>
+      if let some f ← IO.getEnv "PORT_TIMES" then (← IO.FS.Handle.mk f .append).putStrLn s!"FAILED {n} {m}: {(← e.toMessageData.toString)}"
+      -- equal only together with what a branch knows, or not at all
+      if (← w.again.get) == 0 then throw e
+      w.again.modify (· - 1)
+      at_.restore; w.lines.set lines; w.same.set known
+      w.must depth s!"subst {n}"; w.must depth s!"subst {m}"
+  for (m, _) in rest do w.must depth s!"subst {m}"
+  w.go depth
+
+partial def Walk.go (w : Walk) (depth : Nat) : TacticM Unit := do
+  if (← getGoals).isEmpty then return
+  if (← w.left.get) == 0 then throwError "port_eq: too many steps"
+  w.left.modify (· - 1)
+  let g ← getMainGoal
+  let t ← instantiateMVars (← g.getType)
+  let some (_, l, r) := t.eq? | throwError "port_eq: not an equation"
+  if l == r then
+    if ← w.does depth "rfl" then return
+  let (here, there) := (← lets l, ← lets r)
+  let is (k : Bool) (x : Option (Bool × Nat)) := x.any (·.1 == k)
+  -- a value is put in at once; a continuation waits until the other side has come to its own
+  if is false here || is false there then return ← w.shared depth false
+  if is true here && is true there then return ← w.shared depth true
+  let waits := is true here || is true there
+  let next (t : String) : TacticM Bool := do if ← w.does depth t then w.go depth; return true else return false
+  let stuck : TacticM Unit := do throwError "port_eq: the two sides differ\n{← firstDiff g}"
+  -- each branch of a case split on its own
+  let branches (t : String) : TacticM Bool := do
+    unless ← w.does depth t do return false
+    let gs ← getGoals
+    for h in gs do
+      setGoals [h]
+      w.say depth "·"
+      w.go (depth + 1)
+    setGoals []
+    return true
+  g.withContext do
+  let a ← if is true here then pure View.wait else view l
+  let b ← if is true there then pure View.wait else view r
+  let side (left : Bool) (e : String) : String := s!"refine @{if left then "to_left" else "to_right"} {e} ?_"
+  -- a continuation that was compared already
+  let front := match a with | .bind m | .last m => m | _ => l
+  if let .fvar f := front.getAppFn then
+    let n := (← f.getUserName).toString
+    if let some (_, k) := (← w.same.get).find? (·.1 == n) then
+      if ← next s!"refine (same_{n} {" ".intercalate (List.replicate (k + 1) "_")}).trans ?_" then return
+  -- actions that need nothing from the other side
+  for (v, left) in [(a, true), (b, false)] do
+    match v with
+    | .bind m =>
+      if let some (one, _) := runs m.getAppFn.constName then if ← next (side left s!"@{one}") then return
+      if m.isAppOf ``LeanSVM.SolanaM.require then
+        for e in ["check_and", "check_prop", "run_check"] do if ← next (side left s!"@{e}") then return
+    | .last m =>
+      if let some (_, one) := runs m.getAppFn.constName then if one != "" then if ← next (side left s!"@{one}") then return
+      if m.isAppOf ``LeanSVM.SolanaM.require then if ← next (side left "@last_check") then return
+      if m.isAppOf ``ite then if ← next (side left "@run_ite") then return
+    | .cond c =>
+      let known ← (← getLCtx).anyM fun d => do return !d.isImplementationDetail && (← instantiateMVars d.type) == c
+      if known then if ← next (side left "(@if_yes (by assumption))") then return
+      let no := mkNot c
+      let known ← (← getLCtx).anyM fun d => do return !d.isImplementationDetail && (← instantiateMVars d.type) == no
+      if known then if ← next (side left "(@if_no (by assumption))") then return
+    | .done | .wait => pure ()
+  -- the same action on both sides
+  match a, b with
+  | .bind _, .bind _ => if ← next "refine @both_call (fun _ _ => ?_)" then return
+  | .cond _, .cond _ => if ← branches "refine @step_if (fun _ => ?_) (fun _ => ?_)" then return
+  | .wait, _ | _, .wait => pure ()
+  | _, _ => if ← w.does depth "with_reducible rfl" then return
+  if let (.last m, .last m') := (a, b) then if m.getAppFn.isFVar && m.getAppFn == m'.getAppFn then if ← w.does depth "rfl" then return
+  -- different: open what stands there, and nothing else
+  let headOf : View → Option Expr
+    | .bind m | .last m => some m
+    | .cond c => some c
+    | .done | .wait => none
+  let names (e : Option Expr) : NameSet := (e.map consts).getD {}
+  let (A, B) := (names (headOf a), names (headOf b))
+  let open_ (how : Open) (left : Bool) (v : View) (mine yours whole : NameSet) : TacticM Bool := do
+    let some e := headOf v | return false
+    let way := match v with | .bind _ => "head_is" | .last _ => "last_is" | _ => "ite_is"
+    let try_ (names : Array Name) : TacticM Bool := do
+      let shown := ", ".intercalate ((names.map toString).toList ++ [w.base])
+      let t := side left s!"(@{way} (by simp -zeta only [{shown}]; rfl))"
+      -- no change is no step
+      let before := e
+      let saved ← saveState
+      let lines ← w.lines.get
+      if ← w.does depth t then
+        let t' ← instantiateMVars (← (← getMainGoal).getType)
+        let some (_, l', r') := t'.eq? | return false
+        if headOf (← view (if left then l' else r')) == some before then saved.restore; w.lines.set lines; return false
+        w.go depth; return true
+      return false
+    if ← try_ #[] then return true
+    match how with
+    | .front =>
+      let mut front := #[]
+      for n in ← fronts e do if !whole.contains n then if ← unfoldable true n then front := front.push n
+      if !front.isEmpty then return ← try_ front
+      return false
+    | .all =>
+      let mut own := #[]; let mut lib := #[]
+      for n in mine.toList do if !yours.contains n then
+        if ← unfoldable false n then own := own.push n else if ← unfoldable true n then lib := lib.push n
+      if !own.isEmpty then if ← try_ own then return true
+      if !lib.isEmpty then if ← try_ (own ++ lib) then return true
+      return false
+    | .name => if let some n := e.getAppFn.constName? then if ← unfoldable true n then return ← try_ #[n]
+               return false
+  let (L, R) := (consts l, consts r)
+  -- the same call with other arguments: open what only one of them mentions
+  let f? (v : View) := (headOf v).bind (·.getAppFn.constName?)
+  if (f? a).isSome && f? a == f? b && f? a != some ``ite then
+    if ← open_ .all true a A B R then return
+    if ← open_ .all false b B A L then return
+  -- the action in front, if the other side never mentions it
+  if ← open_ .front true a A B R then return
+  if ← open_ .front false b B A L then return
+  -- an `if` before other actions
+  if let (.bind m, .bind m') := (a, b) then if m.isAppOf ``ite && m'.isAppOf ``ite then if m.getArg! 1 == m'.getArg! 1 then
+    if ← branches "refine @both_ite_call (fun _ => ?_) (fun _ => ?_) (fun _ _ => ?_)" then return
+  if let .bind m := a then if m.isAppOf ``ite then if ← branches "refine @left_ite_call (fun _ => ?_) (fun _ => ?_)" then return
+  if let .bind m := b then if m.isAppOf ``ite then if ← branches "refine @right_ite_call (fun _ => ?_) (fun _ => ?_)" then return
+  for how in [Open.all, Open.name] do
+    if ← open_ how true a A B R then return
+    if ← open_ how false b B A L then return
+  if waits then return ← w.shared depth true
+  stuck
+
+end
 
 /-- What the old text means today: every definition outside Lean itself that `e` reaches, with its place in the source and what it mentions. -/
 partial def writeUses (file : String) (e : Expr) : MetaM Unit := do
@@ -134,6 +465,10 @@ partial def writeUses (file : String) (e : Expr) : MetaM Unit := do
   for n in (consts e).toList do visit n
   IO.FS.writeFile file ("\n".intercalate (← out.get).toList ++ "\n")
 
+/-- The proof as plain Lean, line by line, for port.py. -/
+def writeScript (lines : Array String) : TacticM Unit := do
+  if let some f ← IO.getEnv "PORT_SCRIPT" then IO.FS.writeFile f ("\n".intercalate lines.toList ++ "\n")
+
 elab "port_eq" : tactic => do
   if let some file ← IO.getEnv "PORT_USES" then
     let some (_, _, r) := (← instantiateMVars (← (← getMainGoal).getType)).eq? | throwError "port_eq: not an equation"
@@ -142,44 +477,10 @@ elab "port_eq" : tactic => do
   if let some (t, _, _) := (← instantiateMVars (← (← getMainGoal).getType)).eq? then
     if !(t.isAppOf ``LeanSVM.SolanaM) then
       evalTactic (← `(tactic| first | rfl | decide | fail "port_eq: not equal by computing"))
-      logInfo "SCRIPT\nfirst | rfl | decide"; return
-  let mut script : Array String := #[]
-  -- a program that does not import a part of the DSL does not need its rules
+      writeScript #["first | rfl | decide"]; return
   let here := baseLemmas.filter (← getEnv).contains
-  let baseText := baseText here
-  let say (s : Array String) : TacticM Unit := logInfo ("SCRIPT\n" ++ "\n".intercalate s.toList)
-  for round in [0:12] do
-    if (← getGoals).isEmpty then say script; return
-    let g ← getMainGoal
-    let t ← instantiateMVars (← g.getType)
-    let some (_, l, r) := t.eq? | throwError "port_eq: not an equation"
-    let L := consts l; let R := consts r
-    -- a definition that only one side mentions has to go: first the program's own, then also the helpers of lean-svm
-    let mut own : Array Name := #[]; let mut lib : Array Name := #[]
-    for n in L.toList ++ R.toList do
-      if L.contains n != R.contains n then
-        if ← unfoldable false n then own := own.push n else if ← unfoldable true n then lib := lib.push n
-    if own.isEmpty && lib.isEmpty && round > 0 then break
-    let base : Array (TSyntax `Lean.Parser.Tactic.simpLemma) ← here.mapM fun n => `(Lean.Parser.Tactic.simpLemma| $(mkIdent n):ident)
-    let mut moved := false
-    for names in if own.isEmpty then #[lib] else if lib.isEmpty then #[own] else #[own, own ++ lib] do
-      if moved then break
-      let extra : Array (TSyntax `Lean.Parser.Tactic.simpLemma) ← names.mapM fun n => `(Lean.Parser.Tactic.simpLemma| $(mkIdent n):ident)
-      let all := extra ++ base
-      let shown := ", ".intercalate (names.map toString).toList
-      if (← observing? (evalTactic (← `(tactic| simp only [$[$all],*])))).isSome then
-        script := script.push s!"simp only [{if shown == "" then "" else shown ++ ", "}{baseText}]"; moved := true
-      else if (← observing? (evalTactic (← `(tactic| dsimp only [$[$extra],*])))).isSome then
-        script := script.push s!"dsimp only [{shown}]"; moved := true
-    if !moved then break
-  if (← getGoals).isEmpty then say script; return
-  evalTactic (← `(tactic| first | with_reducible rfl | skip))
-  if (← getGoals).isEmpty then say (script.push "with_reducible rfl"); return
-  -- the same reads, checks and calls, but not in the same order
-  match Parser.runParserCategory (← getEnv) `tactic (byState "PortEq.") with
-  | .error e => throwError e
-  | .ok t => evalTactic t
-  if (← getGoals).isEmpty then say (script.push (byState "PortEq."))
-  else
-    throwError "port_eq: the two sides differ\n{← firstDiff (← getMainGoal)}"
+  let w : Walk := { base := baseText here, lines := ← IO.mkRef #[], left := ← IO.mkRef 3000, names := ← IO.mkRef 0, again := ← IO.mkRef 4, same := ← IO.mkRef [] }
+  let _ ← w.does 0 "funext s"
+  w.go 0
+  writeScript (← w.lines.get)
 end PortEq

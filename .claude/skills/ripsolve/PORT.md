@@ -24,5 +24,8 @@ What may differ and still be `same`: names and helpers, the order of reads among
 was made before. What may not: a read that moves across a store or a call (they agree only if the accounts do not overlap, which this equality cannot
 assume), the order of stores.
 
-Checked on real ports: all five Reward handlers and EWMA `Init`. Open there: Incentives `InitEpochPool` (reads `cfg`'s key before the stores, not after
-the first one), EWMA `Crank` and `TriggerSettle` (a byte stored as part of a word). `targets/port/run.sh PROJECT` tests this tool.
+How it works: both versions are walked action by action. The same action on both sides is stepped over without looking inside, a name is unfolded only
+where the two differ, and what follows an `if` is compared once, not once per branch. A stopped run takes its Lean processes with it.
+
+Checked on real ports: the five Reward handlers, four of Insurance, EWMA `Init`. Still open: the oracle adapter's `Crank` (out of time), EWMA `Crank` and
+`TriggerSettle` (a byte stored as part of a word), Incentives `InitEpochPool` (reads `cfg`'s key before the stores, not after the first one). `targets/port/run.sh PROJECT` tests this tool.
