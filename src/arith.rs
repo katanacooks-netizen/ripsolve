@@ -546,7 +546,7 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
         let ax = txt.split(&format!("'{ns}{who}' ")).nth(1).map(|a| a.split_inclusive(|c| c == ']' || c == '\'').next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or("was not accepted".into());
         let bad = txt.lines().filter_map(error).find(|e| e.0 > spans[i].0.saturating_sub(1) && e.0 <= spans[i].1);
         if let Some((l, e)) = &bad { all = false; say[i] = format!("gap {who}: z3 agrees but Lean could not replay one step: {}\n  {}", o.lines().nth(l - 1).unwrap_or("").trim(), e.lines().next().unwrap_or("")); }
-        else if !(ax.starts_with("does not depend") || ax.starts_with("depends on axioms") && ax.split('[').nth(1).is_some_and(|l| l.trim_end_matches(']').split(", ").all(|a| ["propext", "Classical.choice", "Quot.sound"].contains(&a)))) { all = false; say[i] = format!("gap {who}: Lean says it {ax}") }
+        else if !(ax.starts_with("does not depend") || ax.starts_with("depends on axioms") && ax.split('[').nth(1).is_some_and(|l| l.trim_end_matches(']').split(", ").all(|a| ["propext", "Classical.choice", "Quot.sound"].contains(&a)))) { all = false; say[i] = match txt.lines().find_map(error) { Some((l, e)) if ax == "was not accepted" => format!("gap {who}: Lean rejects the file outside the proof: {} ({e})", o.lines().nth(l - 1).unwrap_or("").trim()), _ => format!("gap {who}: Lean says it {ax}") } }
     }
     if let (true, Some(e)) = (all, txt.lines().find_map(error)) { all = false; say.push(format!("gap: Lean rejects line {}: {}", e.0, e.1)) }
     if all { if let Some(d) = std::path::Path::new(out).parent() { let _ = std::fs::create_dir_all(d); } std::fs::write(out, o).map_err(|e| e.to_string())?; }

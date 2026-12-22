@@ -53,7 +53,7 @@ On a gap, try in this order, at most three times:
 ## Write statements that are worth proving
 
 - **Name the program's own definitions** (`claimCompute`, `insDepositMintNat`). A formula copied into the statement proves nothing about the program.
-- Add a hypothesis only if the program guarantees it. When the proof is `ok`, remove each hypothesis in turn and run again; keep only those that are needed.
+- Add a hypothesis only if the program guarantees it. When the proof is `ok`, `prove.sh PROJECT needed FILE.lean` tells which hypotheses named `h…` can be dropped; drop them.
 - State results over `.toNat`, so that wrap-around at 2^64 cannot make a claim true by accident.
 - One plain-English sentence above each theorem. A human reviews the statement, never the proof.
 - Do not weaken a statement just to get `ok`.
