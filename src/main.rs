@@ -1,5 +1,5 @@
 //! ripsolve: a daemon with one loaded program, and a thin client.
-mod arith; mod db; mod ir; mod lean; mod parse; mod search; mod smt; mod templates; mod text; mod vc;
+mod arith; mod carry; mod db; mod ir; mod lean; mod parse; mod search; mod smt; mod templates; mod text; mod vc;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};

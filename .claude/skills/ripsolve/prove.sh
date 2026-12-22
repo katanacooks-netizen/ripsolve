@@ -24,11 +24,6 @@ if [ $mode = step ]; then
   [ -z "$MISSING" ] || echo "note: to build it, PROJECT needs these files from $root/lean:$MISSING"
   exit
 fi
+[ -f "$lib/$helper.olean" ] || { echo "no helper in PROJECT: copy $root/lean/$helper.lean to $helper.lean there, then: lake build Percolator.Verify.Ripsolve"; exit 2; }
 [ $mode = needed ] && exec target/release/ripsolve needed "$file"
-[ $DIFFERS = 1 ] || exec target/release/ripsolve prove "$file" "$out"
-# proved with this clone's helper: does it also hold with the helper that the project has?
-mkdir -p .state/run/$$-new; new=$root/.state/run/$$-new/out.lean; trap 'rm -rf "$root/.state/run/$$-new"' EXIT
-target/release/ripsolve prove "$file" "$new" | sed "s|: $new| with this clone's helper|"
-why="the helper in PROJECT is older or missing; copy $root/lean/$helper.lean to $helper.lean there and rebuild: lake build Percolator.Verify.Ripsolve"
-[ -f "$lib/$helper.olean" ] && case $(LIB=$THEIRS GEN=$RIPSOLVE_DUMP_DIR T=40 sh lean/gen.sh "$new") in *"rc=0"*) why=;; esac
-if [ -z "$why" ]; then cp "$new" "$out"; echo "also checked with PROJECT's own helper: $out"; else echo "nothing written: $why"; exit 1; fi
+exec target/release/ripsolve prove "$file" "$out"

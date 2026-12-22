@@ -17,9 +17,14 @@ pub trait Solver: Send {
 
 pub struct Z3 { child: Child, i: ChildStdin, o: BufReader<ChildStdout>, buf: String, pub ms: f64, pub n: usize }
 pub const RLIMIT: u64 = 6_000_000; // work bound independent of machine load
+extern "C" { fn prctl(option: i32, signal: u64, ...) -> i32; }
 impl Z3 {
     pub fn new(path: &str, wall_ms: u64) -> Z3 {
-        let mut child = Command::new(path).args(["-in", "-smt2"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("z3");
+        let mut c = Command::new(path);
+        c.args(["-in", "-smt2"]).stdin(Stdio::piped()).stdout(Stdio::piped());
+        // z3 ends when the thread that started it ends, also when this program is killed: it would not notice a closed pipe while it works
+        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut c, || { if prctl(1, 9) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) } }); }
+        let mut child = c.spawn().expect("z3");
         let (i, o) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
         let mut z = Z3 { child, i, o, buf: String::new(), ms: 0., n: 0 };
         z.say(&format!("(set-option :produce-models true)(set-option :produce-unsat-assumptions true)(set-option :timeout {wall_ms})(set-option :rlimit {RLIMIT})"));

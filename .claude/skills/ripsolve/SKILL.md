@@ -10,7 +10,7 @@ You write the statement and end it with `by ripsolve`. The tool finds the proof,
     .claude/skills/ripsolve/prove.sh setup                          # once per clone: Linux with systemd, cargo, python3, elan with Lean 4.36.0
     .claude/skills/ripsolve/prove.sh PROJECT FILE.lean [OUT.lean]   # default output: FILE.proved.lean
 
-`PROJECT` is a percolator-lean checkout where the modules that `FILE` imports are already built with `lake build`. Nothing in it is changed. The first run against a project takes up to a minute longer. If the project's helper module is missing or older and the proof needs a newer one, the script writes nothing and says what to copy.
+`PROJECT` is a percolator-lean checkout where the modules that `FILE` imports are already built with `lake build`. Nothing in it is changed. The first run against a project takes up to a minute longer. If the project's helper module is missing, the script says what to copy; if it is older, the output brings along the lemmas it lacks, in `namespace Helper`.
 
 ```lean
 import Percolator.Verify.Ripsolve

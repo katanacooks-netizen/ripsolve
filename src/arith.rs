@@ -666,9 +666,9 @@ impl Scratch {
     }
 }
 impl Drop for Scratch { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
-fn lean_run(root: &str, file: &str) -> Res<String> {
+fn lean_run(root: &str, file: &str, theirs: bool) -> Res<String> {
     let dump = std::env::var("RIPSOLVE_DUMP_DIR").unwrap_or_else(|_| format!("{root}/.state/gen"));
-    let r = std::process::Command::new("sh").arg(format!("{root}/lean/gen.sh")).arg(file).env("GEN", dump).env("N", "1000000").env("W", "100000000").output().map_err(|e| e.to_string())?;
+    let r = std::process::Command::new("sh").arg(format!("{root}/lean/gen.sh")).arg(file).env("LIB", if theirs { std::env::var("THEIRS") } else { std::env::var("LIB") }.unwrap_or_else(|_| format!("{root}/.state/lib"))).env("GEN", dump).env("N", "1000000").env("W", "100000000").output().map_err(|e| e.to_string())?;
     Ok(String::from_utf8_lossy(&r.stdout).into_owned())
 }
 /// Replace every `by ripsolve` in `target`, let Lean check the result, and say one thing per theorem. True if all are proved.
@@ -691,7 +691,7 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
     // the statements as named steps, or Lean's complaint
     let flat = |open: &str| -> Res<Result<Vec<(V, HashMap<String, String>)>, String>> {
         std::fs::write(&probe, src.replacen("import ", "import RipsolveDump\nimport ", 1).replace(mark, &format!("by\n  {open}_with tell_leaves\n  flat_dump\n  sorry"))).map_err(|e| e.to_string())?;
-        let txt = lean_run(root, &probe)?;
+        let txt = lean_run(root, &probe, false)?;
         if let Some((l, e)) = txt.lines().find_map(error) { return Ok(Err(format!("{}, nothing judged: line {} of the file: {e}\n{}", if e.contains("recursion depth") || e.contains("heartbeats") { "UNSUPPORTED: too large for the tool" } else { "invalid statement" }, l.saturating_sub(3), txt.lines().skip_while(|l| !l.contains(": error")).skip(1).take(2).map(|l| l.chars().take(160).collect::<String>()).collect::<Vec<_>>().join("\n")))); }
         let mut dumps: Vec<(V, HashMap<String, String>)> = vec![];
         let mut from = 0;
@@ -738,13 +738,28 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
     for s in spans.iter_mut() { *s = (s.0 + 2, s.1 + 2) }
     // lean/step.py asks for all scripts and checks the finished file itself
     if std::env::var("RIPSOLVE_UNCHECKED").is_ok() { std::fs::write(out, o).map_err(|e| e.to_string())?; return Ok((say.join("\n"), all)); }
+    // the helper of the project, if it is another one
+    let theirs = std::env::var("RIPSOLVE_THEIRS").ok().map(std::fs::read_to_string).transpose().map_err(|e| e.to_string())?;
     // axioms of each theorem, for the check only
     let ns = src.lines().find_map(|l| l.strip_prefix("namespace ")).map(|n| format!("{}.", n.trim())).unwrap_or_default();
     let done = format!("{dir}/{stem}.check.lean");
     let others: Vec<String> = src.match_indices("\ntheorem ").map(|(i, _)| src[i + 9..].split_whitespace().next().unwrap().to_string()).filter(|n| !names.contains(n)).collect();
+    let judge = |o: &str| -> Res<String> {
     std::fs::write(&done, format!("{}\n#eval LeanSVM.Verify.Hygiene.auditNamespaces [{}]\n{}", o.replacen("import ", "import LeanSVM.Verify.Hygiene\nimport ", 1),
         if ns.is_empty() { names.iter().chain(&others).map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ") } else { format!("\"{ns}\"") }, names.iter().chain(&others).map(|n| format!("#print axioms {ns}{n}\n")).collect::<String>())).map_err(|e| e.to_string())?;
-    let txt = lean_run(root, &done)?;
+    lean_run(root, &done, theirs.is_some())
+    };
+    let (mut o, mut txt) = (o, String::new());
+    if let Some(t) = &theirs {
+        // first with what is missing there; if that does not hold, also with everything that has changed
+        let ours = include_str!("../lean/Percolator/Verify/Ripsolve.lean");
+        for deep in [false, true] {
+            let mut moved = spans.clone();
+            let new = match crate::carry::carry(&o, &mut moved, ours, t, deep) { Ok(n) => n, Err(d) => return Ok((format!("{}\nnothing written: a statement here uses `{d}`, which the helper in PROJECT lacks; copy {root}/lean/Percolator/Verify/Ripsolve.lean there and rebuild", say.join("\n")), false)) };
+            txt = judge(&new)?;
+            if deep || !all || txt.lines().find_map(error).is_none() { o = new; spans = moved; break; }
+        }
+    } else { txt = judge(&o)? }
     let standard = |ax: &str| ax.starts_with("does not depend") || ax.starts_with("depends on axioms") && ax.split('[').nth(1).is_some_and(|l| l.trim_end_matches(']').split(", ").all(|a| ["propext", "Classical.choice", "Quot.sound"].contains(&a)));
     let axioms = |who: &str| txt.split(&format!("'{ns}{who}' ")).nth(1).map(|a| a.split_inclusive(|c| c == ']' || c == '\'').next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or("was not accepted".into());
     if all { for who in &others { let ax = axioms(who); if !standard(&ax) { all = false; say.push(format!("gap {who}, not written by the tool: Lean says it {ax}")) } } }

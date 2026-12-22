@@ -1,7 +1,8 @@
 #!/bin/bash
 # . lean/project.sh PROJECT   (in the root of this clone) sets, for a compiled percolator-lean checkout:
 #   LIB      its modules, with this clone's helper in place of its own when the two differ
-#   THEIRS   its modules as they are; DIFFERS=1 when the helpers differ
+#   THEIRS   its modules as they are; the proof is checked against these
+#   RIPSOLVE_THEIRS   its helper, when that differs: the proof then brings along what is missing there
 #   RIPSOLVE_DUMP_DIR   the compiled printer
 helper=Percolator/Verify/Ripsolve
 project=$(realpath "$1") lib=$(realpath "$1")/.lake/build/lib/lean packages=
@@ -9,6 +10,7 @@ project=$(realpath "$1") lib=$(realpath "$1")/.lake/build/lib/lean packages=
 for p in "$project"/.lake/packages/*/.lake/build/lib/lean; do [ -d "$p" ] && packages=$packages:$p; done
 export THEIRS=$lib$packages LIB=$lib$packages DIFFERS=0
 [ -f "$lib/$helper.olean" ] && cmp -s "$project/$helper.lean" "lean/$helper.lean" || DIFFERS=1
+[ $DIFFERS = 0 ] || export RIPSOLVE_THEIRS=$project/$helper.lean
 # Runs in one clone go side by side. They share only this directory, one per key and built whole; the lock is held for that alone.
 key="$DIFFERS $LIB $(stat -c %Y "$lib/Percolator" "$lib/Percolator/Verify" $([ $DIFFERS = 1 ] || echo "$lib/$helper.olean")) $(cat "lean/$helper.lean" lean/RipsolveDump.lean | sha256sum)"
 export RIPSOLVE_DUMP_DIR=$PWD/.state/dump/$(printf %s "$key" | sha256sum | cut -c1-16)
