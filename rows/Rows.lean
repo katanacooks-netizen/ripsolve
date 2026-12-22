@@ -16,7 +16,7 @@ theorem OpOutcome.good {n : Nat} {op : UInt8} {roles : Fin n → DupRole} {Enabl
 /-- **Both old rows.** -/
 theorem oracleFundingAndSnap : OracleFundingAndSnap := by
   intro c pid ms sg ix B live pos tag ok
-  have S := updateOracleOutcome.good (fun _ => trivial) B pos tag ok
+  have S := OpOutcome.good updateOracleOutcome (fun _ => trivial) B pos tag ok
   obtain ⟨en, eff⟩ := updateOracleOutcome.1 c pid ms sg ix S pos tag
   obtain ⟨⟨pre, post, hp, ha, _, k, e⟩, _⟩ := eff ok live
   obtain ⟨_, _, _, _, ⟨r1, r2, r3, r4, r5, r6, r7⟩, _⟩ := en.mp ok

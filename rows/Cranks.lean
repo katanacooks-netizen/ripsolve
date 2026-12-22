@@ -17,15 +17,28 @@ market and Core's program id from its config account. The rules are asked when t
 (an account without lamports is not stored). -/
 def CrankObeysOracleRules (dispatch : Ptr → SolanaM Unit) (marketOf coreOf : ByteArray → Pubkey) : Prop :=
   ∀ (c : Chain) (pid : Pubkey) (ms : List TxAccMeta) (sg : List Pubkey) (ix : ByteArray)
-    (reg : ProgramRegistry) (depth : Nat) (fb : VerifyCpiFullHandler) (stack : List Pubkey) (linked : List (List UInt8)) (post : SvmState),
+    (reg : ProgramRegistry) (depth : Nat) (fb : VerifyCpiFullHandler) (stack : List Pubkey)
+    (linked : List (List UInt8)) (post : SvmState),
     AgaveTxBounds c ms sg ix → 0 < ix.size → byteArrayRead ix 0 = 1 →
-    dispatch ACC_MEM_LO { serializeTx c ms sg ix pid with cpiHandler := linkedHandler reg depth fb stack linked } = .ok () post →
+    dispatch ACC_MEM_LO { serializeTx c ms sg ix pid with
+      cpiHandler := linkedHandler reg depth fb stack linked } = .ok () post →
     ∃ config mkt rest, ms = config :: mkt :: rest ∧
       let cfg := (c.acctOrEmpty config.key).data
       let old := c.acctOrEmpty mkt.key
       mkt.key = marketOf cfg ∧
       (reg (coreOf cfg) = some Core.dispatch → old.lamports ≠ 0 →
-        ∃ i, OracleRules c.slot i (Market.readBytes old.data) (Market.readBytes ((commitTx c ms sg post).acctOrEmpty mkt.key).data))
+        ∃ i, OracleRules c.slot i (Market.readBytes old.data)
+          (Market.readBytes ((commitTx c ms sg post).acctOrEmpty mkt.key).data))
+
+/-- A successful crank of the oracle adapter. -/
+def AdapterCrankObeysRules : Prop :=
+  CrankObeysOracleRules OracleAdapter.dispatch
+    (fun d => (readAdapter d).market) (fun d => (readAdapter d).percProg)
+
+/-- A successful crank of the EWMA oracle. -/
+def EwmaCrankObeysRules : Prop :=
+  CrankObeysOracleRules EwmaOracle.dispatch
+    (fun d => (readEwma d).market) (fun d => (readEwma d).percProg)
 
 /-- What the adapter's one call gives, from any state that has the call's accounts in place. -/
 def CallGives (H : VerifyCpiHandler) (mkt auth prog : AccountView) (pid : Pubkey) (s u : SvmState) : Prop :=
@@ -57,8 +70,7 @@ theorem seeds_kept {s x y : SvmState} {g : Ptr} {m : SolanaM Ptr} (room : 280 �
 theorem SeedStep.of_store {lo base off : Ptr} {k : Nat} (fit : lo.toNat + 280 ≤ 2 ^ 63) (at' : ∃ d : UInt64, base + off = lo + d ∧ 208 ≤ d.toNat ∧ d.toNat + k ≤ 280) :
     lo.toNat + 208 ≤ (base + off).toNat ∧ (base + off).toNat + k ≤ lo.toNat + 280 ∧ (lo + 208).toNat = lo.toNat + 208 := by
   obtain ⟨d, e, h, h'⟩ := at'
-  have a := u64_add_toNat_noWrap (a := lo) (b := 208) (by have : (208 : UInt64).toNat = 208 := rfl
-                                                          omega)
+  have a := u64_add_toNat_noWrap (a := lo) (b := 208) (by have : (208 : UInt64).toNat = 208 := rfl; omega)
   have : (208 : UInt64).toNat = 208 := rfl
   rw [e, u64_add_toNat_noWrap (by omega)]; omega
 
@@ -198,8 +210,13 @@ theorem ewma_gives {reg : ProgramRegistry} {depth fb stack linked} {cfg mkt auth
 syntax "state_step" : tactic
 macro_rules | `(tactic| state_step) => `(tactic| (first
   | intro _
-  | with_reducible apply StateEq.pure | with_reducible apply StateEq.fail | with_reducible apply StateEq.require | with_reducible apply StateEq.loadU8 | with_reducible apply StateEq.loadU16 | with_reducible apply StateEq.loadU32 | with_reducible apply StateEq.loadU64
-  | with_reducible apply StateEq.dataLen | with_reducible apply StateEq.pubkeyEq | with_reducible apply StateEq.mulDiv64 | with_reducible apply StateEq_mulDivCeil | with_reducible apply StateEq_cursor | with_reducible apply StateEq_raw8 | with_reducible apply StateEq_canWrite
+  | with_reducible first
+      | apply StateEq.pure | apply StateEq.fail | apply StateEq.require | apply StateEq.loadU8
+      | apply StateEq.loadU16 | apply StateEq.loadU32 | apply StateEq.loadU64
+  | with_reducible first
+      | apply StateEq.dataLen | apply StateEq.pubkeyEq | apply StateEq.mulDiv64
+      | apply StateEq_mulDivCeil | apply StateEq_cursor | apply StateEq_raw8
+      | apply StateEq_canWrite
   | with_reducible apply parseOracleFeed_state_eq
   | with_reducible apply StateEq.bind | with_reducible apply StateEq.ite | split))
 macro "state_eq" : tactic => `(tactic| repeat' state_step)
@@ -215,7 +232,6 @@ theorem computeCrankStep_state (a b c d e f g : UInt64) (h : Bool) : StateEq (Or
   dsimp only
   state_eq
 
-theorem Reaches.fail {R C : SvmState → SvmState → Prop} {α : Type} (e : UInt64) : Reaches R C (SolanaM.fail e : SolanaM α) := fun _ _ _ run => by cases run
 
 theorem Keeps.own64 {lo : Ptr} {n : Nat} {o v : UInt64} (cap : lo.toNat + n ≤ 2 ^ 64) (h : o.toNat + 8 ≤ n) : Keeps (Around lo n) (LeanSVM.storeU64 lo o v) := by
   have e := u64_add_toNat_noWrap (a := lo) (b := o) (by omega)
@@ -227,15 +243,23 @@ theorem Keeps.own8 {lo : Ptr} {n : Nat} {o : UInt64} {v : UInt8} (cap : lo.toNat
 /-- Walk to the one call `gives` speaks about; `cap` bounds the program's own data window. -/
 syntax "around_call " term ", " term : tactic
 macro_rules | `(tactic| around_call $gives, $cap) => `(tactic| repeat' (first
-  | with_reducible exact Keeps.own64 $cap (by decide) | with_reducible exact Keeps.own8 $cap (by decide)
-  | with_reducible exact Reaches.fail _ | with_reducible exact Keeps.fail _ | with_reducible exact Keeps.pure around_carries _
+  | with_reducible exact Keeps.own64 $cap (by decide)
+  | with_reducible exact Keeps.own8 $cap (by decide)
+  | with_reducible exact Keeps.fail _
+  | with_reducible exact Keeps.pure around_carries _
   | with_reducible exact Reaches.call around_carries fun _ _ _ run => $gives run
-  | with_reducible refine Reaches.after around_carries (Reaches.call around_carries fun _ _ _ run => $gives run) fun _ => ?_
+  | with_reducible
+      refine Reaches.after around_carries ?_ fun _ => ?_
+      exact Reaches.call around_carries fun _ _ _ run => $gives run
   | focus
       with_reducible refine Keeps.same around_carries ?_
-      repeat' (first | with_reducible exact prepareHybridBase_state .. | with_reducible exact computeCrankStep_state .. | state_step)
+      repeat' (first
+        | with_reducible exact prepareHybridBase_state ..
+        | with_reducible exact computeCrankStep_state ..
+        | state_step)
       done
-  | with_reducible refine Reaches.before around_carries ?_ fun _ => ?_ | with_reducible refine Keeps.bind around_carries ?_ fun _ => ?_
+  | with_reducible refine Reaches.before around_carries ?_ fun _ => ?_
+  | with_reducible refine Keeps.bind around_carries ?_ fun _ => ?_
   | with_reducible apply Reaches.ite | with_reducible apply Keeps.ite | split))
 
 set_option maxHeartbeats 4000000 in
@@ -274,13 +298,16 @@ theorem crankCorePre_host (input : Ptr) : Keeps HostEq (crankCorePre input) := b
     | with_reducible exact Keeps.clock
     | focus
         with_reducible refine Keeps.same hostEq_carries ?_
-        repeat' (first | with_reducible exact StateEq_skip _ _ | with_reducible exact StateEq.rawLoadU64 _ | state_step)
+        repeat' (first
+          | with_reducible exact StateEq_skip _ _
+          | with_reducible exact StateEq.rawLoadU64 _
+          | state_step)
         done
     | with_reducible refine Keeps.bind hostEq_carries ?_ fun _ => ?_
     | with_reducible apply Keeps.ite | split)
 
 set_option maxHeartbeats 1000000 in
-theorem adapterCrank_obeys : CrankObeysOracleRules OracleAdapter.dispatch (fun d => (readAdapter d).market) (fun d => (readAdapter d).percProg) := by
+theorem adapterCrank_obeys : AdapterCrankObeysRules := by
   intro c pid ms sg ix reg depth fb stack linked post hB pos op run
   obtain ⟨adp, mkt, feed, pda, core, rest, _, hms, _, _, _, _, hm, _, _, own, _⟩ := adapterCrankGuardAndClamp_proved c pid ms sg ix _ post hB pos op run
   subst hms
@@ -302,7 +329,7 @@ theorem adapterCrank_obeys : CrankObeysOracleRules OracleAdapter.dispatch (fun d
   exact crank_commit b (fun _ => rfl) (by decide) (crankCorePre_host _ _ _ _ h1) sp mem before after call funded own
 
 set_option maxHeartbeats 1000000 in
-theorem ewmaCrank_obeys : CrankObeysOracleRules EwmaOracle.dispatch (fun d => (readEwma d).market) (fun d => (readEwma d).percProg) := by
+theorem ewmaCrank_obeys : EwmaCrankObeysRules := by
   intro c pid ms sg ix reg depth fb stack linked post hB pos op run
   rw [ewo_dispatch_with_eq_op hB pos, op] at run
   replace run : EwmaOracle.handleCrank _ _ = _ := run

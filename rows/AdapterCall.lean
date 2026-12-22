@@ -169,8 +169,7 @@ theorem adapter_call {s u : SvmState} {mkt auth prog : AccountView} {pid : Pubke
   refine ⟨⟨memBytes v.mem (L.call.inv v).dataPtr (L.call.inv v).dataLen.toNat, ?_⟩, live fun z => funded ?_, caller_writable f8.privileges (f8.agreeAccMem hi _ ?_) wr⟩
   · rw [f8.slot] at rules
     exact (same len mkt (by omega) (by omega)) ▸ rules
-  · have a40 := u64_add_toNat_noWrap (a := mkt) (b := ABI.accLamportsOffset) (by have : ABI.accLamportsOffset.toNat = 72 := rfl
-                                                                                 omega)
+  · have a40 := u64_add_toNat_noWrap (a := mkt) (b := ABI.accLamportsOffset) (by have : ABI.accLamportsOffset.toNat = 72 := rfl; omega)
     refine Eq.trans (Eq.symm (readU64_eq_of_memEqRange (s1 := v) (s2 := s) ?_ fun x hx => f8.agreeAccMem hi x ?_)) z
     all_goals have : ABI.accLamportsOffset.toNat = 72 := rfl
     · omega

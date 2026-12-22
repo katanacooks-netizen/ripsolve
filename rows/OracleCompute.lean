@@ -201,7 +201,7 @@ theorem oracleCompute_iff (pre : Market) (slot : UInt64) (ix : ByteArray) (kL kS
   have mx : (if pre.oiLong > pre.oiShort then pre.oiLong else pre.oiShort).toNat = max pre.oiLong.toNat pre.oiShort.toNat := by
     split <;> rename_i h <;> simp only [gt_iff_lt, UInt64.lt_iff_toNat_lt] at h <;> omega
   have p0 : ixPrice ix > 0 ↔ 0 < (ixPrice ix).toNat := UInt64.lt_iff_toNat_lt
-  simp only [empty, full, cap, mx, Bool.and_eq_true, decide_eq_true_eq, p0]
+  simp only [empty, full, mx, Bool.and_eq_true, decide_eq_true_eq, p0]
   -- the two `k` accumulators
   have side : ∀ (P : UInt64), (Ok (move (netMove ix pre).2 (if (netMove ix pre).1 then pre.oiLong else pre.oiShort)
         (if (netMove ix pre).1 then pre.rawBasisLong else pre.rawBasisShort) (if (netMove ix pre).1 then pre.oiShort else pre.oiLong)

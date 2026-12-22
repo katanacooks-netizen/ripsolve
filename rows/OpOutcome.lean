@@ -18,9 +18,11 @@ structure FieldFootprint (n : Nat) where
 2. With fewer accounts, or with another duplicate, it fails.
 3. When it fails, no account changes.
 4. When it succeeds, accounts and bytes outside the footprint keep their value. -/
-def OpOutcome {n : Nat} (op : UInt8) (roles : Fin n → DupRole) (Enabled : Query.Inputs (Fin n) → UInt64 → Prop)
+def OpOutcome {n : Nat} (op : UInt8) (roles : Fin n → DupRole)
+    (Enabled : Query.Inputs (Fin n) → UInt64 → Prop)
     (Eff : Query.Inputs (Fin n) → Chain → Chain → Prop) (fp : FieldFootprint n) : Prop :=
-  (∀ c pid ms sg ix (S : PrefixWithDup n roles c ms sg ix pid), 0 < ix.size → byteArrayRead ix 0 = op →
+  (∀ c pid ms sg ix (S : PrefixWithDup n roles c ms sg ix pid),
+    0 < ix.size → byteArrayRead ix 0 = op →
     let x := Query.inputs c ms sg ix pid (resolvedSlotIdx roles ms S.lenLe)
     let after := runCore c pid ms sg ix
     (coreOk c pid ms sg ix = true ↔ Enabled x c.slot) ∧
@@ -35,7 +37,8 @@ def OpOutcome {n : Nat} (op : UInt8) (roles : Fin n → DupRole) (Enabled : Quer
 
 /-- The market at slot 0 goes from `pre` to `post`, related by `Rel`. Its owner, lamports and size stay. -/
 def MarketEffect {n : Nat} [NeZero n] (Rel : Market → Market → Prop) (x : Query.Inputs (Fin n)) (c after : Chain) : Prop :=
-  ∃ pre post, c.accts (x.key 0) = some pre ∧ after.accts (x.key 0) = some { pre with data := post } ∧
+  ∃ pre post, c.accts (x.key 0) = some pre ∧
+    after.accts (x.key 0) = some { pre with data := post } ∧
     post.size = pre.data.size ∧ Rel (Market.readBytes pre.data) (Market.readBytes post)
 
 /-- The account at slot 0 is a writable market of this program, and it is active. -/
@@ -47,7 +50,8 @@ def ActiveMarket {n : Nat} [NeZero n] (x : Query.Inputs (Fin n)) : Prop :=
 /-! ## 2. Op 4: price and funding (old `OracleRules`, split into its conditions and its effect) -/
 
 /-- The side that gains (`true` = long) and the size of the combined price and funding move. -/
-def oracleNet (newPrice oldPrice diff : UInt64) (fundSign : UInt8) (fundE6 : UInt64) : Bool × UInt64 :=
+def oracleNet (newPrice oldPrice diff : UInt64) (fundSign : UInt8) (fundE6 : UInt64) :
+    Bool × UInt64 :=
   if newPrice > oldPrice then
     if fundE6 == 0 then (true, diff)
     else if fundSign != 0 then (true, diff + fundE6)
@@ -85,21 +89,26 @@ def ixPrice := byteArrayReadU64 ix 1
 def ixSign := byteArrayRead ix 9
 def ixFunding := byteArrayReadU64 ix 10
 
-def priceDiff : UInt64 := if ixPrice ix ≥ pre.markPrice then ixPrice ix - pre.markPrice else pre.markPrice - ixPrice ix
-def noPositions : Prop := pre.oiLong = 0 ∧ pre.oiShort = 0 ∧ pre.rawBasisLong = 0 ∧ pre.rawBasisShort = 0
+def priceDiff : UInt64 :=
+  if ixPrice ix ≥ pre.markPrice then ixPrice ix - pre.markPrice else pre.markPrice - ixPrice ix
+def noPositions : Prop :=
+  pre.oiLong = 0 ∧ pre.oiShort = 0 ∧ pre.rawBasisLong = 0 ∧ pre.rawBasisShort = 0
 def netMove := oracleNet (ixPrice ix) pre.markPrice (priceDiff ix pre) (ixSign ix) (ixFunding ix)
 /-- Largest move of price plus funding in one update; half of it when the last update was in the slot before. -/
 def moveCap : Nat := pre.markPrice.toNat *
-  (if slot == pre.lastOracleSlot + 1 ∧ pre.maxMoveBps > 1 then pre.maxMoveBps >>> 1 else pre.maxMoveBps).toNat / BPS_DEN.toNat
+  (if slot == pre.lastOracleSlot + 1 ∧ pre.maxMoveBps > 1 then pre.maxMoveBps >>> 1
+    else pre.maxMoveBps).toNat / BPS_DEN.toNat
 
 /-- The conditions of old `OracleRules`. -/
 def OracleRulesHold : Prop :=
   pre.lastOracleSlot < slot ∧ 0 < (ixPrice ix).toNat ∧ ixPrice ix ≤ MAX_PRICE ∧
-  (noPositions pre → ixSign ix = 0 ∧ ixFunding ix = 0) ∧ (pre.fundingCfg = 0 → ixSign ix = 0 ∧ ixFunding ix = 0) ∧
+  (noPositions pre → ixSign ix = 0 ∧ ixFunding ix = 0) ∧
+  (pre.fundingCfg = 0 → ixSign ix = 0 ∧ ixFunding ix = 0) ∧
   (¬ noPositions pre → (priceDiff ix pre).toNat + (ixFunding ix).toNat ≤ moveCap slot pre ∧
     (pre.fundingCfg ≠ 0 → ixSign ix ≤ 1)) ∧
   (¬ noPositions pre ∧ pre.fundingCfg ≠ 0 →
-    (ixFunding ix).toNat ≤ oracleFundingCap pre.markPrice pre.fundingCfg (slot - pre.lastOracleSlot))
+    (ixFunding ix).toNat ≤
+      oracleFundingCap pre.markPrice pre.fundingCfg (slot - pre.lastOracleSlot))
 
 /-- The remaining reasons to fail: the open-interest limit at the new price, and results that do not fit 64 bits. -/
 def OracleFits : Prop :=
@@ -135,17 +144,19 @@ def UpdateOracleOutcome : Prop :=
       OracleRulesHold slot x.ix pre ∧ OracleFits slot x.ix pre)
     (fun x c after => MarketEffect (OracleEffect c.slot x.ix) x c after)
     ⟨fun x => [x.key 0], fun x k => if k = x.key 0 then
-      [Market.kLongOff, Market.kShortOff, Market.premiumEwmaOff, Market.markPriceOff, Market.lastOracleSlotOff] else []⟩
+      [Market.kLongOff, Market.kShortOff, Market.premiumEwmaOff, Market.markPriceOff,
+        Market.lastOracleSlotOff] else []⟩
 
 /-- Op 14. One account, the market; no signer. It must be stale, and only `status` changes. -/
 def StartWindDownOutcome : Prop :=
   OpOutcome (n := 1) IxOp.startWindDown (fun _ => .distinct)
     (fun x slot => let pre := Market.readBytes (x.acct 0).data
       ActiveMarket x ∧ pre.lastOracleSlot.toNat + pre.maxStaleness.toNat < slot.toNat)
-    (fun x c after => MarketEffect (fun pre post => post = { pre with status := STATUS_WINDDOWN }) x c after)
+    (fun x c after =>
+      MarketEffect (fun pre post => post = { pre with status := STATUS_WINDDOWN }) x c after)
     ⟨fun x => [x.key 0], fun x k => if k = x.key 0 then [0] else []⟩
 
-/-! ## 3. The two old rows -/
+/-! ## 3. The Op 4 funding rules: the two rows that ca1d7ab removed -/
 
 /-- Old `OracleRules`, same formulas (`s.slot` is `slot`, reads of `s` at `ix.ptr + i` are reads of `ix` at `i`). -/
 def OracleRules (slot : UInt64) (ix : ByteArray) (pre post : Market) : Prop :=
@@ -159,7 +170,8 @@ def OracleRules (slot : UInt64) (ix : ByteArray) (pre post : Market) : Prop :=
     (pre.oiLong == 0 && pre.oiShort == 0 && pre.rawBasisLong == 0 && pre.rawBasisShort == 0)
     pre.fundingCfg (slot - pre.lastOracleSlot) pre.premiumEwma
   let fundingRateCap := pre.markPrice.toNat *
-      (((pre.fundingCfg >>> 32) &&& 0xFFFF).toNat * 100 * min (slot - pre.lastOracleSlot).toNat 720000) /
+      (((pre.fundingCfg >>> 32) &&& 0xFFFF).toNat * 100 *
+        min (slot - pre.lastOracleSlot).toNat 720000) /
       (POS_SCALE.toNat * SLOTS_PER_8H.toNat)
   pre.lastOracleSlot < slot ∧ 0 < price.toNat ∧ price ≤ MAX_PRICE ∧
     post.markPrice = price ∧ post.lastOracleSlot = slot ∧
@@ -170,13 +182,14 @@ def OracleRules (slot : UInt64) (ix : ByteArray) (pre post : Market) : Prop :=
     (¬ empty ∧ pre.fundingCfg ≠ 0 → funding.toNat ≤ fundingRateCap) ∧
     KUpdate pre net.1 net.2 post.kLong post.kShort ∧
     { post with
-      kLong := pre.kLong, kShort := pre.kShort, markPrice := pre.markPrice, lastOracleSlot := pre.lastOracleSlot } =
+      kLong := pre.kLong, kShort := pre.kShort, markPrice := pre.markPrice
+      lastOracleSlot := pre.lastOracleSlot } =
         { pre with premiumEwma := premium }
 
 /-- Both rows: a successful Op 4 obeys `OracleRules`. No premise on the account list. -/
 def OracleFundingAndSnap : Prop :=
-  ∀ c pid ms sg ix, AgaveTxBounds c ms sg ix → Live c ms → 0 < ix.size → byteArrayRead ix 0 = IxOp.updateOracle →
-    coreOk c pid ms sg ix = true →
+  ∀ c pid ms sg ix, AgaveTxBounds c ms sg ix → Live c ms →
+    0 < ix.size → byteArrayRead ix 0 = IxOp.updateOracle → coreOk c pid ms sg ix = true →
     ∃ mkt auth rest pre post, ms = mkt :: auth :: rest ∧ c.accts mkt.key = some pre ∧
       (runCore c pid ms sg ix).accts mkt.key = some post ∧
       OracleRules c.slot ix (Market.readBytes pre.data) (Market.readBytes post.data)

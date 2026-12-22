@@ -10,7 +10,7 @@ open LeanSVM.Verify.ConstructiveChainAuto LeanSVM.Verify.TxForward LeanSVM.Verif
 open LeanSVM.Verify.LinkedCpiAuto LeanSVM.Verify.CpiCommitAuto LeanSVM.Verify.HandlerContract.Contract
 open Percolator Percolator.Core Percolator.Core.Impl Percolator.Audit Ripsolve Percolator.Verify.TypedChainComposition
 
-/-! ## Belongs in lean-svm: `UpdateEv.verifySlots` from any state with the transaction's memory -/
+/-- `UpdateEv.verifySlots` from any state with the transaction's memory. It names no program: a candidate to move to lean-svm. -/
 theorem validates_state {ι α β : Type} {len : UInt64} {u : UpdateEv ι len α β} {c : Chain} {ms : List TxAccMeta} {sg : List Pubkey}
     {ix : ByteArray} {pid : Pubkey} (safe : u.Safe) (bound : u.Bounded) (b : TxSlotBundle c ms sg ix pid ms.length)
     (index : ι → Fin ms.length) (full : ∀ j, b.nonDup (index j) = true) {st w : SvmState} (hMem : st.mem = b.sPre.mem)

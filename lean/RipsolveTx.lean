@@ -263,17 +263,21 @@ theorem word_new {d : ByteArray} {fs : Contract.Words} (n : Nat) {p : Nat} {v : 
     forall_apply_eq_imp_iff₂] at h
   exact (word_put ⟨h.1.1, by omega⟩ fs fun f m => ⟨(h.2 f m).1, by have := (h.2 f m).2; omega⟩).trans e
 
+/-- One field of a record: `t` leaves only facts about offsets, closed by computation. -/
+macro "field_by" t:term : tactic => `(tactic|
+  ((with_reducible refine $t) <;> (try simp only [List.map, UInt64.reduceToNat]) <;> exact rfl))
+
 /-- A record read from bytes after `put`, compared field by field with the record before. `h : size ≤ d.size`. -/
 macro "record_put" n:term ", " h:term : tactic => `(tactic|
   (expand_names
    simp only [UInt64.reduceToNat]
    refine_ands
    all_goals first
-     | ((with_reducible refine word_keep $n $h ?_) <;> (try simp only [List.map, UInt64.reduceToNat]) <;> exact rfl)
-     | ((with_reducible refine word_new $n $h ?_ ?_) <;> (try simp only [List.map, UInt64.reduceToNat]) <;> exact rfl)
-     | ((with_reducible refine pubkey_keep $n $h ?_) <;> (try simp only [List.map, UInt64.reduceToNat]) <;> exact rfl)
-     | ((with_reducible refine byte_keep ?_) <;> (try simp only [List.map, UInt64.reduceToNat]) <;> exact rfl)
-     | ((with_reducible refine u16_same (byte_keep ?_) (byte_keep ?_)) <;> (try simp only [List.map, UInt64.reduceToNat]) <;> exact rfl)
-     | ((with_reducible refine u32_same (byte_keep ?_) (byte_keep ?_) (byte_keep ?_) (byte_keep ?_)) <;> (try simp only [List.map, UInt64.reduceToNat]) <;> exact rfl)))
+     | field_by word_keep $n $h ?_
+     | field_by word_new $n $h ?_ ?_
+     | field_by pubkey_keep $n $h ?_
+     | field_by byte_keep ?_
+     | field_by u16_same (byte_keep ?_) (byte_keep ?_)
+     | field_by u32_same (byte_keep ?_) (byte_keep ?_) (byte_keep ?_) (byte_keep ?_)))
 
 end Ripsolve
