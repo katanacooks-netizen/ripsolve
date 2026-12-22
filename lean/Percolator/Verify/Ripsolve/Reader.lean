@@ -27,8 +27,13 @@ structure Env where
   procs : Simp.SimprocsArray
   /-- calls that the reader does not enter -/
   stops : List Name
-  /-- premises under which the parser refuses the accounts: the lemma's name and its last arguments -/
-  refuse : Option (String × Array Expr) := none
+  /-- how many accounts there are at least, and the proof -/
+  count : Nat
+  countH : Expr
+  /-- only a refusal is to be shown -/
+  refuse : Bool := false
+  /-- the first account that repeats another one, and the proof -/
+  again : Option (Nat × Expr) := none
 
 def Env.lem (e : Env) (l : Name) (xs : Array Expr) : Expr := mkAppN (mkAppN (mkConst l) e.base) xs
 
@@ -342,6 +347,9 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
     let some k ← lit? o | refuse "computed offset" m
     match b with
     | .slot i =>
+      if w == 1 && k == 0 && (e.again.map (·.1)) == some i then
+        start
+        return ← okVal (← mkAppOptM ``again_raw #[none, none, none, none, none, none, e.S, e.cpi, mkNatLit i, p, o, hp, rflNat 0])
       let l ← match w, k with
         | 1, 0 => pure ``rd_marker | 8, 8 => pure ``key_w0 | 8, 16 => pure ``key_w1 | 8, 24 => pure ``key_w2 | 8, 32 => pure ``key_w3
         | _, _ => refuse "header field" m
@@ -393,8 +401,8 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
   | (``AccountView.nextCursor, #[s]) =>
     start
     let k ← slotOf s
-    unless k < e.n do refuse "account beyond the given account count" m
-    return some (.val (mkSlot e (k + 1)) (← mkAppOptM ``next_at #[none, none, none, none, none, none, some e.cpi, some e.S, some e.hl, some (mkNatLit k), some rflTrue]))
+    unless k < e.count do refuse "account beyond the given account count" m
+    return some (.val (mkSlot e (k + 1)) (← mkAppM ``next_at #[e.cpi, e.S, e.countH, mkNatLit k, rflTrue]))
   | (``Input.skipAccounts, #[s, r]) =>
     start
     let k ← slotOf s
@@ -403,7 +411,8 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
       return ← okVal (← mkAppM ``skip_all #[e.cpi, e.S])
     let (``HSub.hSub, #[_, _, _, _, _, d]) := r.getAppFnArgs | refuse "account parsing" m
     unless (← lit? d) == some k do refuse "account parsing" m
-    okVal (← mkAppOptM ``skip_at #[none, none, none, none, none, none, some e.cpi, some e.S, some e.hl, some (mkRawNatLit k), some d, some (rflNat k), some rflTrue])
+    unless k ≤ e.count do refuse "account beyond the given account count" m
+    okVal (← mkAppM ``skip_at #[e.cpi, e.S, e.countH, mkRawNatLit k, ← mkExpectedTypeHint (rflNat k) (← mkEq (← mkAppM ``UInt64.toNat #[d]) (mkRawNatLit k)), rflTrue])
   | (``AccountView.requireNonDup, #[s, er]) => okVal (← mkAppM ``rd_nonDup #[now.h, ← slotIn s, er])
   | (``AccountView.isSigner, #[s]) => okVal (← mkAppM ``rd_signer #[now.h, ← slotIn s])
   | (``AccountView.isWritable, #[s]) => okVal (← mkAppM ``rd_writable #[now.h, ← slotIn s])
@@ -462,7 +471,7 @@ where mkSlot (e : Env) (k : Nat) : Expr :=
 
 /-- The rule for `m`. Where only a refusal is to be shown, a load from an unknown address gives an unknown value. -/
 def ruleOr (now : Now) (m : Expr) : M (Option Step) := do
-  if (← read).refuse.isNone then return ← rule now m
+  if !(← read).refuse then return ← rule now m
   try rule now m catch err =>
     let r ← whnf (mkApp m now.t)
     unless r.isAppOfArity ``SvmStep.ok 3 do throw err
@@ -622,13 +631,12 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
                   let c ← mkLambdaFVars #[t', h', b'] p
                   hint T (e.lem ``bind_push #[now.ws, mkRawNatLit now.room, now.t, T, f, now.h, p₀, q', o, mkRawNatLit size, cells, b, v,
                     mkRawNatLit k, hp, rflNat k, mkApp3 (mkConst ``Nat.le_of_ble_eq_true) (mkRawNatLit (k + 8)) (mkRawNatLit size) rflTrue, rflTrue, c])
-      if let some (l, hs) := e.refuse then if let .const (.str (.str _ "Input") p) _ := q.getAppFn then if p.startsWith "parseStrict" then
-        unless ← withReducible (isDefEq now.t e.pre) do refuse "account parsing after the state changed" m
-        let lem := `Ripsolve.Any ++ .mkSimple (l ++ (p.drop 11).toString)
-        let r := mkAppN (mkConst lem) (e.base.extract 0 5 ++ #[e.S, e.cpi, q.appArg!] ++ hs)
-        let er := if l == "short" then mkConst ``Err.notEnoughAccountKeys else q.appArg!
-        leaf
-        return ← hint (← mkAppOptM ``Res.err #[nE, er]) (e.lem ``bind_rejects #[α, q, f, now.t, er, r])
+      if let some (j, a) := e.again then if let (``AccountView.requireNonDup, #[s, er]) := q.getAppFnArgs then
+        let (b, o, _) ← ptr s
+        if b == .slot j && (← lit? o) == some 0 then
+          unless ← withReducible (isDefEq now.t e.pre) do refuse "account parsing after the state changed" m
+          leaf
+          return ← hint (err er) (← mkAppOptM ``again_no #[none, none, none, none, none, none, e.S, e.cpi, none, a, f, e.hl, er])
       if let .const g _ := q.getAppFn then if e.stops.contains g then
         let some (p₀, _, _, b) := now.stk | refuse "call without a stack buffer" q
         leaf
@@ -644,7 +652,7 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
         hint T (e.lem ``bind_val #[now.t, α, q, f, T, v, r, p])
       | some (.dead er hb) =>
         leaf
-        hint (err er) (← mkAppM ``require_no #[hb])
+        hint (err er) (← mkAppOptM ``require_no #[none, none, none, none, none, none, e.S, e.hl, now.t, none, er, f, hb])
       | some (.guard C v er r) =>
         leaf
         let (T, k) ← withLocalDeclD `hc C fun hc => do
@@ -737,35 +745,62 @@ def opEq (ix : Expr) (k : Nat) : MetaM (Expr × Expr) := do
 
 partial def parts (e : Expr) : List Expr := if e.isAppOfArity ``Prod.mk 4 then e.getArg! 2 :: parts (e.getArg! 3) else [e]
 
-/-- `name.refuses`: too few accounts, or a repeated one among the first `n`, end in an error. Read with no premise on the accounts, up to the parser. -/
-def refusals (prog : Expr) (n : Nat) (op : Option Nat) (name : Name) : MetaM Unit := do
+/-- What the reader rewrites conditions with: the plain rules, and what is known about the number of accounts. -/
+def rewriting (counts : List (Nat × Expr)) : MetaM Simp.Context := do
+  let thms ← simpNames.foldlM (fun (s : SimpTheorems) n => s.addConst n) {}
+  let thms ← counts.foldlM (fun (s : SimpTheorems) (k, h) => s.add (.other (`count ++ .mkSimple (toString k))) #[] h) thms
+  Simp.mkContext (simpTheorems := #[thms]) (congrTheorems := ← getSimpCongrTheorems)
+def countIs (ms : Expr) (k : Nat) (r : Name) : MetaM Expr := do
+  mkEq (← mkAppM ``LE.le #[u64 k, ← mkAppM ``UInt64.ofNat #[← mkAppM ``List.length #[ms]]]) (mkConst r)
+
+/-- `name.refuses`: too few accounts, or a repeated one among the first `N`, end in an error. The run is read once for a list that is too short,
+and once for each account that can be the first to repeat an earlier one; before that one, all is as usual. -/
+def refusals (prog : Expr) (N : Nat) (op : Option Nat) (name : Name) : MetaM Unit := do
   let me ← Term.TermElabM.run' do
     let me ← Term.elabTerm (← `(fun (c : Chain) (ms : List TxAccMeta) (sg : List Pubkey) (ix : ByteArray) (pid : Pubkey) (b : AgaveTxBounds c ms sg ix) (cpi : VerifyCpiHandler) =>
-      let S : HandlerContract.StrictInput.Prefix 0 c ms sg ix pid := anyone b
-      (inp c ms sg ix pid (Nat.zero_le _), S.slots.sPreCpi cpi, ms.length < $(quote n), $(quote n) ≤ ms.length, HandlerContract.StrictInput.Aliased $(quote n) ms))) none
+      (ms.length < $(quote N), $(quote N) ≤ ms.length, HandlerContract.StrictInput.Aliased $(quote N) ms))) none
     Term.synthesizeSyntheticMVarsNoPostponing
     instantiateMVars me
   lambdaTelescope me fun xs body => do
-    let #[_, ms, _, ix, pid, b, cpi] := xs | throwError "setup"
-    let body := if body.isLet then body.letBody!.instantiate1 body.letValue! else body
-    let [x, pre, shortT, longT, aliasT] := parts body | throwError "setup"
-    let S ← mkAppOptM ``anyone #[none, none, none, none, some pid, some b]
-    let hl ← mkAppM ``Nat.zero_le #[longT.appArg!]
+    let #[c, ms, sg, ix, pid, b, cpi] := xs | throwError "setup"
+    let [shortT, longT, aliasT] := parts body | throwError "setup"
+    let S₀ ← mkAppOptM ``anyone #[none, none, none, none, some pid, some b]
     let go (hop : Array (Nat × Expr × Expr)) : MetaM Unit := do
-      let thms ← simpNames.foldlM (fun (s : SimpTheorems) n => s.addConst n) {}
-      let ctx ← Simp.mkContext (simpTheorems := #[thms]) (congrTheorems := ← getSimpCongrTheorems)
-      let env : Env := { base := xs.extract 0 5 ++ #[mkNatLit 0, S, hl], cpi, S, hl, x, n := 0, ms, ix, pid, pre, known := hop.toList, stops := [], simp := ctx, procs := #[← Simp.getSimprocs] }
-      let h ← mkAppM ``At.start #[S, cpi, hl]
-      let ws ← mkAppOptM ``List.nil #[← mkAppM ``Wr #[mkNatLit 0]]
-      let one (l : String) (hs : Array Expr) : MetaM Expr := do
-        let ((T, pf), _) ← (run { t := pre, ws, room := 4096, h, facts := [] } (prog.beta #[mkConst ``ACC_MEM_LO])).run { env with refuse := some (l, hs) } |>.run {}
-        let T ← instantiateMVars T
-        mkLambdaFVars hs (← mkAppM ``refused #[← errs T, ← instantiateMVars pf])
-      let a ← withLocalDeclD `h shortT fun h => one "short" #[h]
-      let b ← withLocalDeclD `l longT fun l => withLocalDeclD `al aliasT fun al => one "twice" #[l, al]
+      let procs := #[← Simp.getSimprocs]
+      -- the run with the first `n` accounts readable
+      let one (n : Nat) (S hl : Expr) (simp : Simp.Context) (count : Nat) (countH : Expr) (again : Option (Nat × Expr)) (hs : Array Expr) : MetaM Expr := do
+        let inp ← mkAppOptM ``inp #[none, c, ms, sg, ix, pid, hl]
+        let pre ← mkAppM ``TxSlotBundle.sPreCpi #[← mkAppM ``HandlerContract.StrictInput.Prefix.slots #[S], cpi]
+        let env : Env := { base := xs.extract 0 5 ++ #[mkNatLit n, S, hl], cpi, S, hl, x := inp, n, ms, ix, pid, pre, known := hop.toList, stops := [], simp, procs, count, countH, refuse := true, again }
+        let h ← mkAppM ``At.start #[S, cpi, hl]
+        let ws ← mkAppOptM ``List.nil #[← mkAppM ``Wr #[mkNatLit n]]
+        let ((T, pf), _) ← (run { t := pre, ws, room := 4096, h, facts := ← again.toList.mapM fun (_, a) => return (← whnfD (← inferType a), a) } (prog.beta #[mkConst ``ACC_MEM_LO])).run env |>.run {}
+        mkLambdaFVars hs (← mkAppM ``refused #[← errs (← instantiateMVars T), ← instantiateMVars pf])
+      let short ← withLocalDeclD `h shortT fun h => do
+        let few ← (List.range (N + 1)).mapM fun d => do
+          let k := N + d
+          return (k, ← mkExpectedTypeHint (← mkAppOptM ``count_few #[none, none, none, none, some b, none, some h, some (u64 k), some rflTrue]) (← countIs ms k ``False))
+        let none_ ← mkAppM ``Nat.zero_le #[longT.appArg!]
+        one 0 S₀ none_ (← rewriting few) 0 none_ none #[h]
+      let goal := (← inferType short).bindingBody!
+      let Q ← withLocalDeclD `j (mkConst ``Nat) fun j => do
+        let St ← mkAppM ``HandlerContract.StrictInput.Prefix #[j, c, ms, sg, ix, pid]
+        let T ← withLocalDeclD `S St fun S => do mkForallFVars #[S] (← mkArrow (← mkAppM ``Again #[S, j]) goal)
+        mkLambdaFVars #[j] (← mkArrow longT T)
+      let mut all ← mkAppOptM ``cases_none #[some Q]
+      for j in [0:N] do
+        let part ← withLocalDeclD `l longT fun l => do
+          withLocalDeclD `S (← mkAppM ``HandlerContract.StrictInput.Prefix #[mkNatLit j, c, ms, sg, ix, pid]) fun S => do
+            withLocalDeclD `a (← mkAppM ``Again #[S, mkNatLit j]) fun a => do
+              let hl ← mkAppOptM ``fit_of #[mkNatLit j, none, none, l, rflTrue]
+              let hl ← mkExpectedTypeHint hl (← mkAppM ``LE.le #[mkNatLit j, longT.appArg!])
+              let counts ← (List.range (N + 1)).mapM fun k => do
+                return (k, ← mkExpectedTypeHint (← mkAppOptM ``count_ge #[none, none, none, none, none, none, some S₀, none, some l, some (u64 k), some rflTrue]) (← countIs ms k ``True))
+              one j S hl (← rewriting counts) N l (some (j, a)) #[l, S, a]
+        all ← mkAppOptM ``cases_next #[some Q, some (mkNatLit j), some all, some part]
       let hyps := xs ++ hop.map (·.2.2)
-      let ty ← mkForallFVars hyps (← mkArrow (mkOr shortT (mkAnd longT aliasT)) (← inferType a).bindingBody!)
-      let pf ← instantiateMVars (← mkLambdaFVars hyps (← mkAppM ``split_refused #[a, b]))
+      let ty ← mkForallFVars hyps (← mkArrow (mkOr shortT (mkAnd longT aliasT)) goal)
+      let pf ← instantiateMVars (← mkLambdaFVars hyps (← mkAppOptM ``split_refused #[none, none, none, none, some pid, none, none, some b, some short, some all]))
       let d := .thmDecl { name := name ++ `refuses, levelParams := [], type := ← instantiateMVars ty, value := pf }
       kernel d; addDecl d
     match op with
@@ -793,17 +828,14 @@ elab_rules : command
       let #[_, ms, _, ix, pid, hl, S, cpi] := xs | throwError "setup"
       let (_, #[_, _, x, pre]) := body.getAppFnArgs | throwError "setup"
       let go (hop : Option (Expr × Nat)) : MetaM Unit := do
-        let thms ← simpNames.foldlM (fun (s : SimpTheorems) n => s.addConst n) {}
         -- the given account count, as rewrite rules
-        let thms ← (List.range (n + 1)).foldlM (fun (s : SimpTheorems) k => do
-          let h ← mkAppOptM ``count_ge #[none, none, none, none, none, none, some S, some hl, some (u64 k), some rflTrue]
-          s.add (.other (`count ++ .mkSimple (toString k))) #[] (← mkExpectedTypeHint h (← mkEq (← mkAppM ``LE.le #[u64 k, ← mkAppM ``UInt64.ofNat #[← mkAppM ``List.length #[ms]]]) (mkConst ``True)))) thms
-        let ctx ← Simp.mkContext (simpTheorems := #[thms]) (congrTheorems := ← getSimpCongrTheorems)
+        let ctx ← rewriting (← (List.range (n + 1)).mapM fun k => do
+          return (k, ← mkExpectedTypeHint (← mkAppOptM ``count_ge #[none, none, none, none, none, none, some S, none, some hl, some (u64 k), some rflTrue]) (← countIs ms k ``True)))
         let known := match hop with
           | some (h, k) => [(0, mkApp3 (mkConst ``OfNat.ofNat [0]) (mkConst ``UInt8) (mkRawNatLit k) (.app (mkConst ``UInt8.instOfNat) (mkRawNatLit k)), h)]
           | none => []
         let base := (xs.extract 0 5).push (← inferType hl).getAppArgs[2]! |>.push S |>.push hl
-        let env : Env := { base, cpi, S, hl, x, n, ms, ix, pid, pre, known, stops, simp := ctx, procs := #[← Simp.getSimprocs] }
+        let env : Env := { base, cpi, S, hl, x, n, ms, ix, pid, pre, known, stops, simp := ctx, procs := #[← Simp.getSimprocs], count := n, countH := hl }
         let h ← mkAppM ``At.start #[S, cpi, hl]
         let ws ← mkAppOptM ``List.nil #[← mkAppM ``Wr #[mkNatLit n]]
         let ((T, pf), st) ← (run { t := pre, ws, room := 4096, h, facts := [] } (prog.beta #[mkConst ``ACC_MEM_LO])).run env |>.run {}
@@ -854,5 +886,8 @@ elab "#read_cover " most:num &"op" o:num " := " p:term : command => do
       logInfo m!"with {n} accounts: {w}"; return
     let all ← (← get).messages.toList.mapM fun m => m.data.toString
     set before
-    logInfo m!"COVERED with {n} accounts, {((← IO.monoMsNow) - t0) / 1000} s{if all.any fun w => (w.splitOn "NO refusal").length > 1 then ", no refusal lemma" else ""}"; return
+    match all.findSome? fun w => (w.splitOn "NO refusal lemma: ")[1]? with
+    | some why => logInfo m!"READ with {n} accounts, but no rejection lemma: {why}"
+    | none => logInfo m!"COVERED with {n} accounts, {((← IO.monoMsNow) - t0) / 1000} s"
+    return
 end Ripsolve.Any.Read

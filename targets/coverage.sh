@@ -1,6 +1,6 @@
 #!/bin/bash
 # targets/coverage.sh PROJECT [NAME..]: which operations of PROJECT can `#read_handler` read as they are? One line for each, and the total.
-# For each operation the smallest number of accounts at which the reader does not run out of accounts. NAME: only these, such as Core_6.
+# ok: read, with the lemma that wrong account lists are rejected; read: without it; no: what stops the reader. For each operation the smallest number of accounts at which the reader does not run out of accounts. NAME: only these, such as Core_6.
 cd "$(dirname "$0")/.." || exit 2; [ -n "$1" ] || { sed -n 2,3p "$0"; exit 2; }
 P=$1; shift; . lean/project.sh "$P"; . lean/steps.sh
 export LEAN_J=1 W=400 N=40 T=${T:-300}; export D; D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
@@ -11,7 +11,7 @@ ops() { while read -r name module list; do for o in $list; do
 done; done; }
 one() {
   r=$(sh lean/gen.sh "$D/$1.lean" | grep -v "^$" | sed 's/^.*\.lean:[0-9:]* *\(error\)*:* *//'); f=$(echo "$r" | grep -v "rc=0" | tr '\n' ' ' | tr -s ' ')
-  case $f in *COVERED*) echo "ok   $1 ${f#*COVERED }";; *) echo "no   $1 $f";; esac | cut -c1-210
+  case $f in *COVERED*) echo "ok   $1 ${f#*COVERED }";; *"READ with"*) echo "read $1 ${f#*READ }";; *) echo "no   $1 $f";; esac | cut -c1-210
 }
 export -f one
 ONLY="$*"; ops << 'L' | xargs -P "${JOBS:-4}" -I{} bash -c 'one {}' | sort -V > "$D/all"
@@ -27,4 +27,4 @@ Amm OracleAmmMatcher 0 2 3 4
 Vault PercolatorVault 0 1 2 3 4 5 6 7 8 9
 Reward RewardModule 0 1 2 3 4
 L
-cat "$D/all"; echo "$(grep -c '^ok' "$D/all") of $(wc -l < "$D/all") operations are read completely"
+cat "$D/all"; echo "$(grep -c '^ok' "$D/all") of $(wc -l < "$D/all") operations are done: read, and every wrong account list is shown to be rejected. $(grep -c '^read' "$D/all") more are read without that."

@@ -665,7 +665,7 @@ theorem fact_or {a b : Nat} {k : Nat} {P Q : Prop} (h : P ∨ Q) (p : P → a �
   h.elim (fun x => Nat.le_trans (Nat.min_le_left _ _) (p x)) (fun x => Nat.le_trans (Nat.min_le_right _ _) (q x))
 theorem fit_of {a b k : Nat} (h : b ≤ k) (l : Nat.ble a b = true) : a ≤ k := Nat.le_trans (Nat.le_of_ble_eq_true l) h
 /-- The account count check of a parser. -/
-theorem count_ge (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) {k : UInt64} (l : Nat.ble k.toNat n = true) :
+theorem count_ge (S : Prefix n c ms sg ix pid) {N : Nat} (hl : N ≤ ms.length) {k : UInt64} (l : Nat.ble k.toNat N = true) :
     (k ≤ UInt64.ofNat ms.length) = True := by
   have b := S.bounds.1
   have : MAX_TX_ACCOUNTS < 2 ^ 64 := by decide
@@ -823,7 +823,7 @@ theorem num_accounts (S : Prefix n c ms sg ix pid) : Input.numAccounts ACC_MEM_L
   have e := (S.slots.validInputWithCpi cpi).numAccsEq
   rw [TxSlotBundle.specs, txAccSpecs_length] at e
   exact congrArg (SvmStep.ok · _) e
-theorem next_at (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) (k : Nat) (l : Nat.ble (k + 1) n = true) :
+theorem next_at (S : Prefix n c ms sg ix pid) {N : Nat} (hl : N ≤ ms.length) (k : Nat) (l : Nat.ble (k + 1) N = true) :
     AccountView.nextCursor (S.slots.slotPtr k) (S.slots.sPreCpi cpi) = .ok (S.slots.slotPtr (k + 1)) (S.slots.sPreCpi cpi) :=
   S.slots.nextCursor_at_cpi cpi (Nat.le_trans (Nat.le_of_ble_eq_true l) hl)
 theorem skip_ok (S : Prefix n c ms sg ix pid) {k : Nat} (hk : k ≤ ms.length) :
@@ -831,7 +831,7 @@ theorem skip_ok (S : Prefix n c ms sg ix pid) {k : Nat} (hk : k ≤ ms.length) :
       .ok (afterAccsPtr ACC_MEM_LO S.slots.specs) (S.slots.sPreCpi cpi) := by
   have h := (S.slots.validInputWithCpi cpi).skipAccounts_valid k (by rw [TxSlotBundle.specs, txAccSpecs_length]; exact hk)
   unfold TxSlotBundle.specs at h; rw [txAccSpecs_length] at h; exact h
-theorem skip_at (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) (k : Nat) {d : UInt64} (hd : d.toNat = k) (l : Nat.ble k n = true) :
+theorem skip_at (S : Prefix n c ms sg ix pid) {N : Nat} (hl : N ≤ ms.length) (k : Nat) {d : UInt64} (hd : d.toNat = k) (l : Nat.ble k N = true) :
     Input.skipAccounts (S.slots.slotPtr k) (UInt64.ofNat ms.length - d) (S.slots.sPreCpi cpi) =
       .ok (afterAccsPtr ACC_MEM_LO S.slots.specs) (S.slots.sPreCpi cpi) := by
   have b := S.bounds.1
@@ -866,74 +866,65 @@ variable {c : Chain} {ms : List TxAccMeta} {sg : List Pubkey} {ix : ByteArray} {
 /-- Any bounded transaction can be read with no premise on its accounts. -/
 theorem anyone (b : AgaveTxBounds c ms sg ix) : Prefix 0 c ms sg ix pid := ⟨b, by simp⟩
 
-def guards {α : Type} (p : Nat → Ptr) (e : UInt64) (next : SolanaM α) : List Nat → SolanaM α
-  | [] => next
-  | i :: is => AccountView.requireNonDup (p i) e >>= fun _ => guards p e next is
-
 theorem fails_bind {α β : Type} {m : SolanaM α} {f : α → SolanaM β} {t : SvmState} {e : UInt64} (h : m t = .err e t) : (m >>= f) t = .err e t := by
   change (match m t with | .ok a s => f a s | .err e s => .err e s) = _; rw [h]
 
-theorem guards_fail {α : Type} {S : Prefix 0 c ms sg ix pid} {cpi : VerifyCpiHandler} {e : UInt64} {next : SolanaM α} {n : Nat} (al : StrictInput.Aliased n ms) :
-    guards S.slots.slotPtr e next (List.range n) (S.slots.sPreCpi cpi) = .err e (S.slots.sPreCpi cpi) := by
-  have some_ : ¬ ∀ i ∈ List.range n, (S.slots.sPreCpi cpi).mem (S.slots.slotPtr i) = ABI.nonDupMarker := fun all => al (by
-    rw [List.Nodup, List.pairwise_iff_getElem]
-    intro i j hi hj lt
-    simp only [List.length_map, List.length_take] at hi hj
-    have full (k : Nat) (h : k < n ∧ k < ms.length) :=
-      nonDup_of_marker_on_validInput (S.slots.validInputWithCpi cpi) (k := k) (by simpa only [TxSlotBundle.specs, txAccSpecs_length] using h.2)
-        (all _ (List.mem_range.mpr h.1))
-    rw [List.getElem_map, List.getElem_map, List.getElem_take, List.getElem_take]
-    exact txAccSpecs_nonDup_key_ne c ms sg (i := i) (j := j) (by omega) (by omega) (Nat.ne_of_lt lt) (full i (by omega)) (full j (by omega)))
-  generalize List.range n = is at some_
-  induction is with
-  | nil => exact absurd (by simp) some_
-  | cons i is ih =>
-    rw [guards]
-    by_cases hi : (S.slots.sPreCpi cpi).mem (S.slots.slotPtr i) = ABI.nonDupMarker
-    · rw [CheckedDispatch.bind_ok ((AccountView.requireNonDup_ok_iff _ e _ _).mpr ⟨hi, rfl⟩)]
-      exact ih fun h => some_ (List.forall_mem_cons.mpr ⟨hi, h⟩)
-    · exact fails_bind (requireNonDup_rejects_dup_preserves_state _ _ _ hi)
+/-- Accounts without a duplicate marker have different keys. -/
+theorem nodup_of_marks (b : AgaveTxBounds c ms sg ix) {k : Nat}
+    (all : ∀ i, i < k → i < ms.length → (anyone (pid := pid) b).slots.sPre.mem ((anyone (pid := pid) b).slots.slotPtr i) = ABI.nonDupMarker) :
+    ((ms.take k).map TxAccMeta.key).Nodup := by
+  rw [List.Nodup, List.pairwise_iff_getElem]
+  intro i j hi hj lt
+  simp only [List.length_map, List.length_take] at hi hj
+  have full (q : Nat) (h : q < k ∧ q < ms.length) :=
+    nonDup_of_marker_on_validInput (anyone (pid := pid) b).slots.validInput (k := q) (by simpa only [TxSlotBundle.specs, txAccSpecs_length] using h.2) (all _ h.1 h.2)
+  rw [List.getElem_map, List.getElem_map, List.getElem_take, List.getElem_take]
+  exact txAccSpecs_nonDup_key_ne c ms sg (i := i) (j := j) (by omega) (by omega) (Nat.ne_of_lt lt) (full i (by omega)) (full j (by omega))
 
-theorem count_no {S : Prefix 0 c ms sg ix pid} (cpi : VerifyCpiHandler) {k : UInt64} (short : ms.length < k.toNat) {α : Type} {e : UInt64} {g : UInt64 → SolanaM α} :
-    (Input.numAccounts ACC_MEM_LO >>= fun num => SolanaM.require (num >= k) e >>= fun _ => g num) (S.slots.sPreCpi cpi) = .err e (S.slots.sPreCpi cpi) := by
-  have b : ms.length < 2 ^ 64 := Nat.lt_of_le_of_lt S.bounds.1 (by decide)
-  rw [CheckedDispatch.bind_ok (num_accounts cpi S)]
-  refine fails_bind ((require_if (C := False) (eq_false ?_)).trans (ite_eq_right not_false))
-  rw [decide_eq_true_eq, ge_iff_le, UInt64.le_iff_toNat_le, UInt64.toNat_ofNat', Nat.mod_eq_of_lt b]
+/-- Slot `j` repeats an earlier account. -/
+def Again (S : Prefix n c ms sg ix pid) (j : Nat) : Prop := S.slots.sPre.mem (S.slots.slotPtr j) ≠ ABI.nonDupMarker
+
+/-- Of a list with a repetition, read the accounts before the first one that repeats. -/
+theorem first_again (b : AgaveTxBounds c ms sg ix) : ∀ N, StrictInput.Aliased N ms → ∃ j, j < N ∧ ∃ S : Prefix j c ms sg ix pid, Again S j
+  | 0, al => absurd (by simp) al
+  | N + 1, al => by
+    by_cases u : ((ms.take N).map TxAccMeta.key).Nodup
+    · have S : Prefix N c ms sg ix pid := ⟨b, u⟩
+      refine ⟨N, Nat.lt_succ_self _, S, fun m => al (nodup_of_marks (pid := pid) b fun i hi li => ?_)⟩
+      rcases Nat.lt_succ_iff_lt_or_eq.mp hi with h | rfl
+      · exact (S.facts i li h).marker
+      · exact m
+    · obtain ⟨j, l, h⟩ := first_again b N u; exact ⟨j, Nat.lt_succ_of_lt l, h⟩
+
+theorem again_no (S : Prefix n c ms sg ix pid) {cpi : VerifyCpiHandler} {j : Nat} (a : Again S j) {f : Unit → SolanaM Unit} {hl : n ≤ ms.length} {e : UInt64} :
+    Sim S hl ((AccountView.requireNonDup (S.slots.slotPtr j) e >>= f) (S.slots.sPreCpi cpi)) (.err e) := ⟨_, fails_bind (requireNonDup_rejects_dup_preserves_state _ _ _ a)⟩
+/-- The marker of a repeated account, read by hand: something else than the marker of a new one. -/
+theorem again_raw (S : Prefix n c ms sg ix pid) {cpi : VerifyCpiHandler} {j : Nat} {p q : UInt64} (hp : p = S.slots.slotPtr j + q) (hq : q.toNat = 0) :
+    rawLoadU8 p (S.slots.sPreCpi cpi) = .ok (S.slots.sPre.mem (S.slots.slotPtr j)) (S.slots.sPreCpi cpi) := by
+  obtain rfl : q = 0 := UInt64.toNat_inj.mp hq
+  rw [hp, u64_add_0]; rfl
+
+theorem count_few (b : AgaveTxBounds c ms sg ix) {N : Nat} (short : ms.length < N) {k : UInt64} (l : Nat.ble N k.toNat = true) : (k ≤ UInt64.ofNat ms.length) = False := by
+  have := Nat.lt_of_le_of_lt b.1 (by decide : MAX_TX_ACCOUNTS < 2 ^ 64)
+  have := Nat.le_of_ble_eq_true l
+  refine eq_false fun h => ?_
+  rw [UInt64.le_iff_toNat_le, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)] at h
   omega
 
-set_option hygiene false in
-macro "parser_rejects " n:num p:ident u:ident v:ident s:ident d:ident : command => `(
-  theorem $s {S : Prefix 0 c ms sg ix pid} (cpi : VerifyCpiHandler) (e : UInt64) (short : ms.length < $n) :
-      $p ACC_MEM_LO e (S.slots.sPreCpi cpi) = .err Err.notEnoughAccountKeys (S.slots.sPreCpi cpi) := by
-    unfold $p $u
-    simp only [bind_assoc]
-    exact count_no cpi short
-  theorem $d {S : Prefix 0 c ms sg ix pid} (cpi : VerifyCpiHandler) (e : UInt64) (l : $n ≤ ms.length) (al : StrictInput.Aliased $n ms) :
-      $p ACC_MEM_LO e (S.slots.sPreCpi cpi) = .err e (S.slots.sPreCpi cpi) := by
-    unfold $p
-    rw [CheckedDispatch.bind_ok ($v (S.slots.validInputWithCpi cpi) (by simpa only [TxSlotBundle.specs, txAccSpecs_length] using l))]
-    exact guards_fail (S := S) (next := pure _) al)
-open ValidSerializedInput in
-parser_rejects 1 Input.parseStrict1 Input.parse1 parse1_valid short1 twice1
-open ValidSerializedInput in
-parser_rejects 2 Input.parseStrict2 Input.parse2 parse2_valid short2 twice2
-open ValidSerializedInput in
-parser_rejects 3 Input.parseStrict3 Input.parse3 parse3_valid short3 twice3
-open ValidSerializedInput in
-parser_rejects 4 Input.parseStrict4 Input.parse4 parse4_valid short4 twice4
-open ValidSerializedInput in
-parser_rejects 7 Input.parseStrict7 Input.parse7 parse7_valid short7 twice7
+theorem cases_none {Q : Nat → Prop} : ∀ j, j < 0 → Q j := fun _ h => absurd h (Nat.not_lt_zero _)
+theorem cases_next {Q : Nat → Prop} {k : Nat} (a : ∀ j, j < k → Q j) (b : Q k) : ∀ j, j < k + 1 → Q j := fun j h =>
+  (Nat.lt_succ_iff_lt_or_eq.mp h).elim (a j) fun e => e ▸ b
 
-theorem bind_rejects {S : Prefix n c ms sg ix pid} {hl : n ≤ ms.length} {α : Type} {m : SolanaM α} {f : α → SolanaM Unit} {t : SvmState} {e : UInt64}
-    (r : m t = .err e t) : Sim S hl ((m >>= f) t) (.err e) := ⟨t, fails_bind r⟩
 def Errs (T : Res n) : Prop := ∃ e, T = .err e
 theorem errs_err {e : UInt64} : Errs (.err e : Res n) := ⟨e, rfl⟩
 theorem errs_ite {C : Prop} [Decidable C] {T T' : Res n} (a : Errs T) (b : Errs T') : Errs (if C then T else T') := by split <;> assumption
 /-- A run that only has error leaves. -/
 theorem refused {S : Prefix n c ms sg ix pid} {hl : n ≤ ms.length} {r : SvmStep Unit} {T : Res n} (h : Errs T) (s : Sim S hl r T) : ∃ e t, r = .err e t := by
   obtain ⟨e, rfl⟩ := h; exact ⟨e, s⟩
-theorem split_refused {n : Nat} {P : Prop} (a : ms.length < n → P) (b : n ≤ ms.length → StrictInput.Aliased n ms → P) :
-    (ms.length < n ∨ n ≤ ms.length ∧ StrictInput.Aliased n ms) → P := fun h => h.elim a fun h => b h.1 h.2
+/-- Too few accounts, or a repeated one among the first `N`: all of these end in an error. -/
+theorem split_refused {N : Nat} {P : Prop} (b : AgaveTxBounds c ms sg ix) (a : ms.length < N → P)
+    (k : ∀ j, j < N → N ≤ ms.length → ∀ S : Prefix j c ms sg ix pid, Again S j → P) :
+    (ms.length < N ∨ N ≤ ms.length ∧ StrictInput.Aliased N ms) → P := fun h => h.elim a fun ⟨l, al⟩ => by
+  obtain ⟨j, lt, S, d⟩ := first_again (pid := pid) b N al; exact k j lt l S d
 end Refusals
 end Ripsolve.Any
