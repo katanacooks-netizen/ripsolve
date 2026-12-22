@@ -45,7 +45,7 @@ There is one line per theorem. The output file is written only if all of them ar
 
 | Answer | Meaning | What to do |
 |---|---|---|
-| `ok NAME` | Proved. Lean accepted it with the three standard axioms. | Done. The output file has your statements and complete proofs; do not compile, read or edit it again. |
+| `ok NAME` | Proved. Lean accepted it with the three standard axioms, and percolator-lean's hygiene audit passes. | Done. The output file has your statements and complete proofs; do not compile, read or edit it again. |
 | `false NAME: PART at x = …` | `PART` fails for these inputs. | Check the inputs against the code. Either the statement lacks a condition that the program really enforces, or you found a bug. **Report a bug; do not hide it behind a new hypothesis.** |
 | `gap NAME: PART` | Neither proved nor refuted. It names the part that is missing and often the product it lacks a fact about. | See below. |
 | `invalid statement …` | Lean rejects the statement itself. | Fix the type or name error on that line. |
@@ -67,7 +67,8 @@ On a gap, try in this order, at most three times:
 ## What it can and cannot do
 
 - **Can:** `UInt64`, `UInt8`, `Bool` and `Nat` with `+ - * / %`, min, max, comparisons, if-then-else, `∧ ∨ ¬ → ↔`, lean-svm `Scalar` computations (`.eval = .ok …`), products and rounded division.
-- **Cannot:** induction, lists, sums and traces of many transactions, statements about account bytes or whole transactions, `∃`. For some claims with products of three or more unknowns it reports a gap.
+- **Any number of operations, in any order:** define one operation as `inductive Step : State → State → Prop`, using the program's own formulas. Prove what each operation keeps `by ripsolve`, then lift it with `Ripsolve.Flat.Runs.keep` (and `ratio_trans` for value per share). `targets/rows/InsNav.lean` is a complete example.
+- **Cannot:** find the induction itself, sums over lists, statements about account bytes or whole transactions, `∃`. For some claims with products of three or more unknowns it reports a gap; bounding the rounded quotient in a theorem of its own usually closes it.
 - Typical time is 3 to 15 seconds, and one to two minutes for a large computation. Runs in the same clone wait for each other, so put related theorems in one file.
 
 The other commands (`ripsolve PROGRAM feed …`) search for invariants over hand-copied rules in `programs/*.lp`. They are experimental and their answers are not Lean proofs.

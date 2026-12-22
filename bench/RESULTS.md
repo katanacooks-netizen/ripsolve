@@ -24,3 +24,16 @@ Limits:
 - The tokens spent on building the tool are not included.
 
 Setup: claude-sonnet-5-6, medium effort, a fresh sandboxed session per cell, the same prompt in both arms, compiled project and sources available, no old proofs.
+
+## Rows with traces and harder products
+
+Here a model wrote the statements, the intermediate facts and the lifting over a trace; the tool wrote the step proofs. "Text" is the length of that source file divided by four. The tokens that the model read and thought were **not metered**, and building the tool in between is not included, so this is not a measured saving. The same rows without the tool were not run.
+
+| Row | Text the model wrote, about | Runs of the tool | Of these, runs after which the tool was improved |
+|---|---|---|---|
+| protected_payout_never_shrinks | 900 tokens | 2 | 1 |
+| insPoolTrace_nav_nondecreasing | 800 tokens | 4 | 2 |
+| bounty_pv_sequential_redemptions | 500 tokens | 1 | 0 |
+| ins_deposit_min_shares_bound | 800 tokens | 5 | 4 |
+| claims after a resolution (two old rows) | 1600 tokens | 4 | 3 |
+| resolve_winner_haircut_bound | 300 tokens | 1 | 1 |

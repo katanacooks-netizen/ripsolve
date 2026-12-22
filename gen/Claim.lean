@@ -32,10 +32,10 @@ theorem claimCompute_iff (lb posPnl num den pool totPnl dRes dCap cap slot : UIn
     · keep ds3 z_s1 z_s2 m_s2 l_x2 l_x3 h1 h4; closer
     · keep ds3 z_s1 z_s2 m_s2 l_x2 l_x3 h1 h5; closer
     · keep h6; closer
-    · keep dx3 ds3 ds4 b_pool z_s1 m_s2 l_x2 l_x3 h1 h2 h7; closer
+    · keep ds3 ds4 b_pool z_s1 z_s2 m_s2 l_x2 l_x3 h1 h2 h7; closer
     · keep ds3 ds5 b_dRes z_s1 z_s2 m_s2 l_x2 l_x3 h1 h3 h8; closer
     · keep ds3 ds6 z_s1 z_s2 m_s2 l_x2 l_x3 h1 h4 h9; closer
-    · keep dx3 ds3 ds7 z_s1 m_s2 l_x2 l_x3 h1 h5 h10; closer
+    · keep ds3 ds7 z_s1 z_s2 m_s2 l_x2 l_x3 h1 h5 h10; closer
     · keep ds8 b_totPnl h6 h11; closer
   · rintro ⟨h0, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
@@ -43,12 +43,12 @@ theorem claimCompute_iff (lb posPnl num den pool totPnl dRes dCap cap slot : UIn
     · keep l_x3 h2; closer
     · keep ds3 l_x2 l_x3 h0; closer
     · keep ds3 l_x2 l_x3 h1; closer
-    · keep ds3 b_cap' l_x2 l_x3 h7; closer
+    · keep ds3 l_x2 l_x3 h2; closer
     · keep ds3 b_dCap' l_x2 l_x3 h8; closer
     · keep h4; closer
     · keep ds3 ds4 b_pool l_x2 l_x3 h0 h5; closer
     · keep ds3 ds5 b_dRes l_x2 l_x3 h1 h6; closer
-    · keep ds3 ds6 l_x2 l_x3 h2 h7; closer
+    · keep ds3 ds6 b_cap' l_x2 l_x3 h7; closer
     · keep ds3 ds7 b_dCap' l_x2 l_x3 h8; closer
     · keep ds8 b_totPnl h4 h9; closer
 end Percolator.Core.Audit

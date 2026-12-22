@@ -33,7 +33,6 @@ theorem resolve_covers {w0 pool totPnl slot w0' num : UInt64} {ins buf rew tRes 
   have b_tIns := tIns.toNat_lt
   have b_tRes := tRes.toNat_lt
   have b_tRew := tRew.toNat_lt
-  have b_x7 := x7.toNat_lt
   have q_s15_s16 := Ripsolve.Flat.mul_mono' ds15 ds16
   have l_buf' : buf'.toNat = buf.toNat := by keep dx5 dx11 g1 g19; closer
   have l_ins' : ins'.toNat = ins.toNat := by keep dx1 dx2 dx5 dx8 g1 ds1 dx4 dx7 ds8 g18 b_ins; closer
@@ -42,9 +41,9 @@ theorem resolve_covers {w0 pool totPnl slot w0' num : UInt64} {ins buf rew tRes 
   have l_tBuf' : tBuf'.toNat = tBuf.toNat := by keep dx5 g1 ds12 g23 b_tBuf; closer
   have l_tIns' : tIns'.toNat = tIns.toNat := by keep dx1 dx2 dx5 dx8 g1 dx4 ds2 ds7 ds11 g22 b_tIns; closer
   have l_tRes' : tRes'.toNat = tRes.toNat := by keep dx1 g1 ds10 g21 b_tRes; closer
-  have l_tRew' : tRew'.toNat = tRew.toNat := by keep ds3 ds4 ds5 ds6 ds9 ds13 g20 g24 b_tRew l_rew'; closer
-  have l_s1 : s1 = ins.toNat := by keep dx5 dx8 g1 dx4 dx7 ds8 g18 b_x7 l_ins'; closer
-  have l_s4 : s4 = tRew.toNat := by keep dx1 dx3 g1 ds4 b_tRew; closer
+  have l_tRew' : tRew'.toNat = tRew.toNat := by keep dx1 dx3 dx5 dx6 g1 dx4 ds4 ds6 ds13 g24 b_tRew; closer
+  have l_s1 : s1 = ins.toNat := by keep dx1 dx2 g1 ds1 g3; closer
+  have l_s2 : s2 = tIns.toNat := by keep dx1 dx2 g1 ds2 b_tIns; closer
   have l_s14 : s14 = num.toNat := by keep dx9 ds14 g16; closer
   refine ⟨?_, ?_, ?_⟩
   · keep l_pool'; closer
@@ -81,10 +80,12 @@ theorem claim_loss {lb posPnl num den pool left dRes dCap cap slot pool' dRes' c
     (hden : den ≠ 0) (loss : claimed * num.toNat + count ≤ paid * den.toNat + count * den.toNat) :
     (claimed + posPnl.toNat) * num.toNat + (count + 1) ≤ (paid + (cap'.toNat - cap.toNat)) * den.toNat + (count + 1) * den.toNat := by
   expand
+  have b_num := num.toNat_lt
   have z_s2 := Ripsolve.Flat.mul_zero_or ds2
+  have t_s4 := Ripsolve.Flat.share_le' ds2 ds4
   have m_s4 := Ripsolve.Flat.div_le ds4
   have r_s8_s4 := Ripsolve.Flat.mul_quot ds8 ds4
-  have l_s6 : s6 = s4 := by keep g2 g4 ds6 z_s2 m_s4; closer
+  have l_s6 : s6 = s4 := by keep g2 g4 ds6 b_num t_s4; closer
   have l_x1 : x1.toNat = s4 := by keep dx1 l_s6; closer
   have l_x2 : x2.toNat = s4 := by keep dx2 g2 z_s2 m_s4 l_x1; closer
   · keep g2 g1 r_s8_s4 l_x2; closer

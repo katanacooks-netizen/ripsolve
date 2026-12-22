@@ -139,8 +139,14 @@ theorem mul_quot {a b n d m q : Nat} (h : a * b = m) (k : n / d = q) : b = d →
 theorem mul_quot' {a b n d m q : Nat} (h : a * b = m) (k : n / d = q) : a = d →
     (b ≤ q → m ≤ n) ∧ (d ≠ 0 ∧ m ≤ n → b ≤ q) ∧ (n ≤ m → q ≤ b) ∧ (n < m → q < b) ∧ (d ≠ 0 ∧ q ≤ b → n < m + d) := mul_quot (Nat.mul_comm b a ▸ h) k
 theorem swap {a b x : Nat} (h : a * b = x) : b * a = x := Nat.mul_comm a b ▸ h
-theorem quot_sum {n d e q x u v : Nat} (h : n / (d + e) = q) (hu : x * d = u) (hv : x * e = v) : x ≤ q → u + v ≤ n := fun l => by
-  subst hu hv h; rw [← Nat.mul_add]; exact Nat.le_trans (Nat.mul_le_mul_right _ l) (Nat.div_mul_le_self ..)
+theorem quot_sum {n d e q x u v : Nat} (h : n / (d + e) = q) (hu : x * d = u) (hv : x * e = v) :
+    (x ≤ q → u + v ≤ n) ∧ (d + e ≠ 0 ∧ q ≤ x → n < u + v + (d + e)) := by
+  have m := mul_quot (Nat.mul_add x d e) h rfl
+  subst hu hv; exact ⟨m.1, m.2.2.2.2⟩
+theorem mul_const (k : Nat) {a b x : Nat} (h : a * b = x) : (k ≤ a → k * b ≤ x) ∧ (a ≤ k → x ≤ k * b) :=
+  ⟨fun l => h ▸ Nat.mul_le_mul_right b l, fun l => h ▸ Nat.mul_le_mul_right b l⟩
+theorem mul_scale (k l : Nat) {a b c x y : Nat} (h : a * b = x) (g : c * b = y) : k * a ≤ l * c → k * x ≤ l * y := fun p => by
+  subst h g; rw [← Nat.mul_assoc, ← Nat.mul_assoc]; exact Nat.mul_le_mul_right b p
 theorem share_ratio {a x s b y t m n q r u v : Nat} (hm : a * x = m) (hq : m / s = q) (hn : b * y = n) (hr : n / t = r) (hu : x * t = u) (hv : y * s = v) :
     a = b ∧ t ≠ 0 ∧ u ≤ v → q ≤ r := by
   rintro ⟨rfl, ht, l⟩; subst hm hq hn hr hu hv
@@ -171,7 +177,7 @@ theorem ratio_trans {a s b t c u : Nat} (h : 0 < t) (p : a * t ≤ b * s) (q : b
     _ ≤ c * t * s := Nat.mul_le_mul_right s q
     _ = c * s * t := Nat.mul_right_comm ..
 /-- Ends a step whose facts are linear arithmetic, choices and equalities. -/
-macro "closer" : tactic => `(tactic| first | grind | grind (splitImp := true) (splits := 24) | omega)
+macro "closer" : tactic => `(tactic| first | with_reducible assumption | (intros; with_reducible assumption) | grind | grind (splitImp := true) (splits := 24) | omega)
 
 /-- A closed 64-bit constant is its number. -/
 simproc_decl closed64 (UInt64.toNat _) := fun e => do

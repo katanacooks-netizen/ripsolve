@@ -86,6 +86,8 @@ fn offers<'a>(f: &'a V, x: &str) -> Vec<&'a V> {
 }
 
 fn vars_of(smt: &str) -> BTreeSet<String> { smt.split('|').skip(1).step_by(2).map(String::from).collect() }
+/// Names of the facts that are tried only when the rest is not enough.
+const RARE: [&str; 4] = ["p_", "q_", "r_", "o_"];
 struct Fact { name: String, smt: String, have: Option<String>, stmt: String }
 struct Step { name: String, op: String, a: V, b: V }
 pub struct Goal { facts: Vec<(String, V)>, given: Vec<V>, left: Vec<V>, right: Vec<V>, iff: bool, vars: BTreeMap<String, String>, order: Vec<(String, usize)>, inputs: Vec<String>, names: Names, lits: BTreeSet<u128> }
@@ -203,12 +205,12 @@ impl Goal {
 }
 
 // ------------------------------------------------------------------ the prover
-struct Prover<'a> { path: String, runs: &'a [Env], vars: Vec<BTreeSet<String>>, hyp: HashMap<String, BTreeSet<String>>, log: Vec<(String, f64, usize)>, g: &'a Goal, z: Z3, facts: Vec<Fact>, steps: Vec<Step>, n: usize, dead: BTreeSet<usize>, used: BTreeSet<usize> }
+struct Prover<'a> { path: String, runs: &'a [Env], vars: Vec<BTreeSet<String>>, hyp: HashMap<String, BTreeSet<String>>, log: Vec<(String, f64, usize)>, g: &'a Goal, z: Z3, facts: Vec<Fact>, steps: Vec<Step>, n: usize, dead: BTreeSet<usize>, used: BTreeSet<usize>, rare: bool, wait: Vec<String> }
 impl<'a> Prover<'a> {
     fn new(g: &'a Goal, path: &str, runs: &'a [Env]) -> Prover<'a> {
         let mut z = Z3::new(path, 20000);
         for (v, k) in &g.vars { z.say(&if k == "bool" { format!("(declare-const |{v}| Bool)") } else { format!("(declare-const |{v}| Int)(assert (<= 0 |{v}|))") }) }
-        let mut p = Prover { path: path.into(), runs, vars: vec![], hyp: HashMap::new(), log: vec![], g, z, facts: vec![], steps: vec![], n: 0, dead: BTreeSet::new(), used: BTreeSet::new() };
+        let mut p = Prover { path: path.into(), runs, vars: vec![], hyp: HashMap::new(), log: vec![], g, z, facts: vec![], steps: vec![], n: 0, dead: BTreeSet::new(), used: BTreeSet::new(), rare: false, wait: vec![] };
         for (n, f) in &g.facts {
             if op(f) == "=" && opaque(&f[1]) { p.steps.push(Step { name: n[1..].into(), op: op(&f[1]).into(), a: f[1][1].clone(), b: f[1][2].clone() }) }
             else { p.add(n.clone(), smt(f), None, lean(f)) }
@@ -225,14 +227,16 @@ impl<'a> Prover<'a> {
     fn twin(&self) -> Prover<'a> {
         let mut z = Z3::new(&self.path, 20000);
         for (v, k) in &self.g.vars { z.say(&if k == "bool" { format!("(declare-const |{v}| Bool)") } else { format!("(declare-const |{v}| Int)(assert (<= 0 |{v}|))") }) }
-        let mut p = Prover { path: self.path.clone(), runs: self.runs, vars: vec![], hyp: HashMap::new(), log: vec![], g: self.g, z, facts: vec![], steps: vec![], n: 0, dead: self.dead.clone(), used: BTreeSet::new() };
+        let mut p = Prover { path: self.path.clone(), runs: self.runs, vars: vec![], hyp: HashMap::new(), log: vec![], g: self.g, z, facts: vec![], steps: vec![], n: 0, dead: self.dead.clone(), used: BTreeSet::new(), rare: true, wait: vec![] };
         for f in &self.facts { p.add(f.name.clone(), f.smt.clone(), f.have.clone(), f.stmt.clone()) }
         for s in &self.steps { p.steps.push(Step { name: s.name.clone(), op: s.op.clone(), a: s.a.clone(), b: s.b.clone() }) }
         p
     }
     fn mark(&mut self, what: &str) { let (t, n) = self.log.iter().fold((0., 0), |a, x| (a.0 + x.1, a.1 + x.2)); let (ms, k) = (self.z.ms - t, self.z.n - n); self.log.push((what.into(), ms, k)) }
     fn add(&mut self, name: String, smt: String, have: Option<String>, stmt: String) {
-        self.z.say(&format!("(declare-const f{} Bool)(assert (=> f{} {smt}))", self.facts.len(), self.facts.len()));
+        // the solver hears of a rarely needed fact only when it is needed
+        let t = format!("(declare-const f{} Bool)(assert (=> f{} {smt}))", self.facts.len(), self.facts.len());
+        if RARE.iter().any(|k| name.starts_with(k)) { self.wait.push(t) } else { self.z.say(&t) }
         self.vars.push(vars_of(&smt));
         self.facts.push(Fact { name, smt, have, stmt });
     }
@@ -285,13 +289,26 @@ impl<'a> Prover<'a> {
                 }
             }
         }
+        // constants as factors, when there are few of them
+        let k: Vec<u128> = self.g.lits.iter().copied().filter(|n| (2..1 << 32).contains(n)).collect();
+        if k.len() <= 6 {
+            let side = |t: &Step| [(t.a.clone(), t.b.clone(), format!("d{}", t.name)), (t.b.clone(), t.a.clone(), format!("(Ripsolve.Flat.swap d{})", t.name))];
+            for t in st.iter().filter(|t| t.op == "*") { for (i, (a, b, d)) in side(t).into_iter().enumerate() { for n in &k {
+                self.add(format!("p_{}_{n}_{i}", t.name), format!("(and (=> (<= {n} {0}) (<= (* {n} {1}) |{2}|)) (=> (<= {0} {n}) (<= |{2}| (* {n} {1}))))", smt(&a), smt(&b), t.name), Some(format!("Ripsolve.Flat.mul_const {n} {d}")), String::new());
+            } } }
+            for t in st.iter().filter(|t| t.op == "*") { for u in st.iter().filter(|u| u.op == "*" && u.name != t.name) {
+                for (a, b, d) in side(t) { for (c, e, f) in side(u) { if b == e { for n in &k { for l in &k {
+                    self.add(format!("p_{}_{}_{n}_{l}", t.name, u.name), format!("(=> (<= (* {n} {}) (* {l} {})) (<= (* {n} |{}|) (* {l} |{}|)))", smt(&a), smt(&c), t.name, u.name), Some(format!("Ripsolve.Flat.mul_scale {n} {l} {d} {f}")), String::new());
+                } } } } }
+            } }
+        }
         // two shares of the same amount: the one with the larger ratio is larger. The ratios are compared by products that the statement has.
         let prod = |a: &V, b: &V| st.iter().filter(|t| t.op == "*").find_map(|t| if t.a == *a && t.b == *b { Some((t.name.clone(), format!("d{}", t.name))) } else if t.a == *b && t.b == *a { Some((t.name.clone(), format!("(Ripsolve.Flat.swap d{})", t.name))) } else { None });
         // a quotient by a sum, multiplied out
         for q in st.iter().filter(|q| q.op == "/" && op(&q.b) == "+") {
             let with = |d: &V| -> Vec<(V, String, String)> { st.iter().filter(|t| t.op == "*").flat_map(|t| [(&t.a, &t.b, format!("d{}", t.name)), (&t.b, &t.a, format!("(Ripsolve.Flat.swap d{})", t.name))].into_iter().filter(|x| x.1 == d).map(|x| (x.0.clone(), t.name.clone(), x.2)).collect::<Vec<_>>()).collect() };
             for (x, u, du) in with(&q.b[1]) { for (y, v, dv) in with(&q.b[2]) { if x == y {
-                self.add(format!("p_{}_{u}_{v}", q.name), format!("(=> (<= {} |{}|) (<= (+ |{u}| |{v}|) {}))", smt(&x), q.name, smt(&q.a)), Some(format!("Ripsolve.Flat.quot_sum d{} {du} {dv}", q.name)), String::new());
+                self.add(format!("p_{}_{u}_{v}", q.name), format!("(and (=> (<= {0} |{1}|) (<= (+ |{u}| |{v}|) {2})) (=> (and (not (= {3} 0)) (<= |{1}| {0})) (< {2} (+ |{u}| |{v}| {3}))))", smt(&x), q.name, smt(&q.a), smt(&q.b)), Some(format!("Ripsolve.Flat.quot_sum d{} {du} {dv}", q.name)), String::new());
             } } }
         }
         let share: Vec<(&Step, &Step)> = st.iter().filter(|q| q.op == "/").filter_map(|q| Some((q, st.iter().find(|t| t.op == "*" && atom(&q.a) == Some(&t.name))?))).collect();
@@ -324,7 +341,7 @@ impl<'a> Prover<'a> {
     fn core(&mut self, hyps: &[String], goal: &str) -> Option<(Vec<usize>, Vec<usize>)> {
         let g = self.literal(&format!("(not {goal})"));
         let every: Vec<usize> = (0..self.facts.len()).collect();
-        let all: Vec<usize> = every.iter().copied().filter(|i| !["p_", "q_", "r_", "o_"].iter().any(|k| self.facts[*i].name.starts_with(k))).collect();
+        let all: Vec<usize> = every.iter().copied().filter(|i| !RARE.iter().any(|k| self.facts[*i].name.starts_with(k))).collect();
         let mut ex = hyps.to_vec();
         ex.push(g.clone());
         // the nearest facts first: definitions of the names in the goal, then of the names in those
@@ -340,7 +357,9 @@ impl<'a> Prover<'a> {
         }
         // then without the definitions of names already known to equal another one
         let live: Vec<usize> = all.iter().copied().filter(|i| !self.dead.contains(i)).collect();
-        if !ok && (self.dead.is_empty() || self.check(&live, &ex) != Ans::Unsat) && self.check(&all, &ex) != Ans::Unsat && (every.len() == all.len() || self.check(&every, &ex) != Ans::Unsat) { return None; }
+        let known = !ok && (self.dead.is_empty() && self.check(&all, &ex) == Ans::Unsat || !self.dead.is_empty() && (self.check(&live, &ex) == Ans::Unsat || self.check(&all, &ex) == Ans::Unsat));
+        if !ok && !known && self.rare { for t in std::mem::take(&mut self.wait) { self.z.say(&t) } }
+        if !ok && !known && (!self.rare || every.len() == all.len() || self.check(&every, &ex) != Ans::Unsat) { return None; }
         let keep = |c: Vec<String>| -> Vec<String> { c.into_iter().filter(|x| *x != g).collect() };
         let mut c = keep(self.z.core());
         // drop what is not needed: definitions first, found equalities and assumptions last
@@ -524,7 +543,7 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
     let flat = |open: &str| -> Res<Result<Vec<(V, HashMap<String, String>)>, String>> {
         std::fs::write(&probe, src.replacen("import ", "import RipsolveDump\nimport ", 1).replace(mark, &format!("by\n  {open}_with tell_leaves\n  flat_dump\n  sorry"))).map_err(|e| e.to_string())?;
         let txt = lean_run(root, &probe)?;
-        if let Some((l, e)) = txt.lines().find_map(error) { return Ok(Err(format!("invalid statement, nothing judged: line {} of the file: {e}\n{}", l.saturating_sub(3), txt.lines().skip_while(|l| !l.contains(": error")).skip(1).take(2).map(|l| l.chars().take(160).collect::<String>()).collect::<Vec<_>>().join("\n")))); }
+        if let Some((l, e)) = txt.lines().find_map(error) { return Ok(Err(format!("{}, nothing judged: line {} of the file: {e}\n{}", if e.contains("recursion depth") || e.contains("heartbeats") { "UNSUPPORTED: too large for the tool" } else { "invalid statement" }, l.saturating_sub(3), txt.lines().skip_while(|l| !l.contains(": error")).skip(1).take(2).map(|l| l.chars().take(160).collect::<String>()).collect::<Vec<_>>().join("\n")))); }
         let mut dumps: Vec<(V, HashMap<String, String>)> = vec![];
         let mut from = 0;
         for (i, _) in txt.match_indices("FLAT {") {
@@ -570,7 +589,8 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
     let ns = src.lines().find_map(|l| l.strip_prefix("namespace ")).map(|n| format!("{}.", n.trim())).unwrap_or_default();
     let done = format!("{root}/.state/gen/{stem}.check.lean");
     let others: Vec<String> = src.match_indices("\ntheorem ").map(|(i, _)| src[i + 9..].split_whitespace().next().unwrap().to_string()).filter(|n| !names.contains(n)).collect();
-    std::fs::write(&done, format!("{o}\n{}", names.iter().chain(&others).map(|n| format!("#print axioms {ns}{n}\n")).collect::<String>())).map_err(|e| e.to_string())?;
+    std::fs::write(&done, format!("{}\n#eval LeanSVM.Verify.Hygiene.auditNamespaces [{}]\n{}", o.replacen("import ", "import LeanSVM.Verify.Hygiene\nimport ", 1),
+        if ns.is_empty() { names.iter().chain(&others).map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ") } else { format!("\"{ns}\"") }, names.iter().chain(&others).map(|n| format!("#print axioms {ns}{n}\n")).collect::<String>())).map_err(|e| e.to_string())?;
     let txt = lean_run(root, &done)?;
     let standard = |ax: &str| ax.starts_with("does not depend") || ax.starts_with("depends on axioms") && ax.split('[').nth(1).is_some_and(|l| l.trim_end_matches(']').split(", ").all(|a| ["propext", "Classical.choice", "Quot.sound"].contains(&a)));
     let axioms = |who: &str| txt.split(&format!("'{ns}{who}' ")).nth(1).map(|a| a.split_inclusive(|c| c == ']' || c == '\'').next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or("was not accepted".into());
@@ -578,11 +598,11 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
     for (i, who) in names.iter().enumerate() {
         if !say[i].starts_with("ok") { continue; }
         let ax = txt.split(&format!("'{ns}{who}' ")).nth(1).map(|a| a.split_inclusive(|c| c == ']' || c == '\'').next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or("was not accepted".into());
-        let bad = txt.lines().filter_map(error).find(|e| e.0 > spans[i].0.saturating_sub(1) && e.0 <= spans[i].1);
+        let bad = txt.lines().filter_map(error).map(|e| (e.0 - 1, e.1)).find(|e| e.0 > spans[i].0.saturating_sub(1) && e.0 <= spans[i].1);
         if let Some((l, e)) = &bad { all = false; say[i] = format!("gap {who}: z3 agrees but Lean could not replay one step: {}\n  {}", o.lines().nth(l - 1).unwrap_or("").trim(), e.lines().next().unwrap_or("")); }
         else if !(ax.starts_with("does not depend") || ax.starts_with("depends on axioms") && ax.split('[').nth(1).is_some_and(|l| l.trim_end_matches(']').split(", ").all(|a| ["propext", "Classical.choice", "Quot.sound"].contains(&a)))) { all = false; say[i] = match txt.lines().find_map(error) { Some((l, e)) if ax == "was not accepted" => format!("gap {who}: Lean rejects the file outside the proof: {} ({e})", o.lines().nth(l - 1).unwrap_or("").trim()), _ => format!("gap {who}: Lean says it {ax}") } }
     }
-    if let (true, Some(e)) = (all, txt.lines().find_map(error)) { all = false; say.push(format!("gap: Lean rejects line {}: {}", e.0, e.1)) }
+    if let (true, Some(e)) = (all, txt.lines().find_map(error)) { all = false; say.push(format!("gap: Lean or its audit rejects line {}: {}", e.0 - 1, e.1)) }
     if all { if let Some(d) = std::path::Path::new(out).parent() { let _ = std::fs::create_dir_all(d); } std::fs::write(out, o).map_err(|e| e.to_string())?; }
     say.push(format!("{:.0}s{}", t.elapsed().as_secs_f64(), if all { format!(", checked by Lean: {out}") } else { ", nothing written".into() }));
     Ok((say.join("\n"), all))
