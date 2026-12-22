@@ -26,6 +26,33 @@ theorem mul_le (A B : Nat) {a b x : Nat} (h : a * b = x) : a ≤ A ∧ b ≤ B �
 
 theorem div_zero_of {a b x : Nat} (h : a / b = x) : b = 0 → x = 0 := by rintro rfl; rw [← h, Nat.div_zero]
 theorem div_le {a b x : Nat} (h : a / b = x) : x ≤ a := h ▸ Nat.div_le_self a b
+-- a rounded-down share `a * b / d`
+theorem share_le {a b d p x : Nat} (h : a * b = p) (k : p / d = x) : b ≤ d → x ≤ a := fun l => by
+  subst h k; exact Nat.div_le_of_le_mul (Nat.mul_comm d a ▸ Nat.mul_le_mul_left a l)
+theorem share_le' {a b d p x : Nat} (h : a * b = p) (k : p / d = x) : a ≤ d → x ≤ b := share_le (Nat.mul_comm b a ▸ h) k
+theorem share_all {a b d p x : Nat} (h : a * b = p) (k : p / d = x) : b = d ∧ d ≠ 0 → x = a := fun ⟨l, m⟩ => by
+  subst h k l; exact Nat.mul_div_cancel a (Nat.pos_of_ne_zero m)
+theorem share_all' {a b d p x : Nat} (h : a * b = p) (k : p / d = x) : a = d ∧ d ≠ 0 → x = b := share_all (Nat.mul_comm b a ▸ h) k
+/-- What rounding and the missing part take from `a` is at most what is missing from `d`. -/
+theorem share_loss {a b d p x : Nat} (h : a * b = p) (k : p / d = x) : a ≤ d ∧ b ≤ d → a + b ≤ d + x := fun ⟨l, m⟩ => by
+  subst h k
+  rcases Nat.eq_zero_or_pos d with rfl | hd
+  · omega
+  rcases Nat.le_total (a + b) d with q | q
+  · exact Nat.le_trans q (Nat.le_add_right ..)
+  have : a + b - d ≤ a * b / d := by
+    rw [Nat.le_div_iff_mul_le hd]
+    obtain ⟨u, rfl⟩ := Nat.exists_eq_add_of_le l
+    obtain ⟨v, hv⟩ := Nat.exists_eq_add_of_le m
+    have e : a + b - (a + u) = b - u := by omega
+    rw [e]
+    obtain ⟨w, rfl⟩ := Nat.exists_eq_add_of_le (show u ≤ b by omega)
+    have : a = w + v := by omega
+    subst this
+    rw [Nat.add_sub_cancel_left]
+    simp only [Nat.mul_add, Nat.mul_comm]
+    omega
+  omega
 /-- Ends a step whose facts are linear arithmetic, choices and equalities. -/
 macro "closer" : tactic => `(tactic| first | grind | grind (splitImp := true) (splits := 24) | omega)
 

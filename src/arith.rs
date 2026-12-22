@@ -206,6 +206,15 @@ impl<'a> Prover<'a> {
                     }
                 }
             }
+            // a rounded-down share a * b / d
+            if let (Some(m), "/") = (st.iter().find(|t| t.op == "*" && atom(&s.a) == Some(&t.name)), s.op.as_str()) {
+                let (x, y, w) = (smt(&m.a), smt(&m.b), format!("d{} d{n}", m.name));
+                for (k, l, f) in [("s", "share_le", format!("(=> (<= {y} {b}) (<= |{n}| {x}))")), ("t", "share_le'", format!("(=> (<= {x} {b}) (<= |{n}| {y}))")),
+                    ("u", "share_all", format!("(=> (and (= {y} {b}) (not (= {b} 0))) (= |{n}| {x}))")), ("v", "share_all'", format!("(=> (and (= {x} {b}) (not (= {b} 0))) (= |{n}| {y}))")),
+                    ("w", "share_loss", format!("(=> (and (<= {x} {b}) (<= {y} {b})) (<= (+ {x} {y}) (+ {b} |{n}|)))"))] {
+                    self.add(format!("{k}_{n}"), f, Some(format!("Ripsolve.Flat.{l} {w}")), String::new());
+                }
+            }
             if s.op == "/" {
                 self.add(format!("z_{n}"), format!("(=> (= {b} 0) (= |{n}| 0))"), Some(format!("Ripsolve.Flat.div_zero_of d{n}")), String::new());
                 self.add(format!("m_{n}"), format!("(<= |{n}| {a})"), Some(format!("Ripsolve.Flat.div_le d{n}")), String::new());
@@ -413,6 +422,7 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<String> {
         leaves.push(txt[from..i].match_indices("LEAF ").filter_map(|(k, _)| { let (n, t) = txt[from + k + 5..].split_once(' ')?; Some((n.into(), serde_json::Deserializer::from_str(t).into_iter::<String>().next()?.ok()?)) }).collect());
         from = i;
     }
+    if let Some(e) = txt.lines().find(|l| l.contains(": error")) { return Err(format!("Lean rejects the statement, so nothing was judged:\n{e}")); }
     if dumps.len() != src.matches(mark).count() { return Err(format!("Lean could not flatten the statement:\n{}", txt.lines().filter(|l| !l.contains("FLAT {")).take(30).collect::<Vec<_>>().join("\n"))); }
     let z3 = std::env::var("Z3").unwrap_or_else(|_| format!("{root}/.venv/bin/z3"));
     let (mut o, mut rest, mut info, mut bad) = (String::new(), src.as_str(), vec![format!("Lean flattened in {lean_ms} ms")], vec![]);
