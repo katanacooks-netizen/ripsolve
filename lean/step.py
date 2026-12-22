@@ -8,7 +8,7 @@ more='--more' in sys.argv; f,o=[os.path.abspath(a) for a in sys.argv[1:] if a!='
 R=os.path.dirname(os.path.dirname(os.path.abspath(__file__))); os.chdir(R)
 s=open(f).read(); t0=time.time(); b=os.path.basename(f)[:-5]
 os.makedirs('.state/run',exist_ok=True)
-D=tempfile.mkdtemp(prefix='step-',dir=os.path.join(R,'.state/run')); atexit.register(shutil.rmtree,D,True)
+D=tempfile.mkdtemp(prefix=f'{os.getpid()}-step-',dir=os.path.join(R,'.state/run')); atexit.register(shutil.rmtree,D,True)
 def stop(kind,m): print(f'{kind} {T}: {m.strip()}\n{time.time()-t0:.0f}s, nothing written'); sys.exit(1)
 def lean(name,text):
     a=f'{D}/{b}_{name}.lean'; open(a,'w').write(text)
