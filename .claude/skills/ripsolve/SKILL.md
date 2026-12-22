@@ -33,13 +33,19 @@ theorem claim_pays_at_most_pnl {lb posPnl num den pool totPnl dRes dCap cap slot
 end Percolator.Verify.ClaimHaircut
 ```
 
+## Order of work
+
+1. **The statement is given:** run the command first, before reading anything: not the program, not this folder, not `prove.sh`. Copy the statements into a file, end each with `by ripsolve`, add the import of the helper, and run, all in one call. A person or a script can do this without a model.
+2. **Only then, and only if the answer is `false`, `gap` or `invalid`,** read the definitions that the answer names.
+3. **The statement is not written yet:** read just the definition it is about, write the statement, and go to 1.
+
 ## Read the answer
 
 There is one line per theorem. The output file is written only if all of them are `ok` (exit code 0).
 
 | Answer | Meaning | What to do |
 |---|---|---|
-| `ok NAME` | Proved. Lean accepted it with the three standard axioms. | Use the output file as it is. |
+| `ok NAME` | Proved. Lean accepted it with the three standard axioms. | Done. The output file has your statements and complete proofs; do not compile, read or edit it again. |
 | `false NAME: PART at x = …` | `PART` fails for these inputs. | Check the inputs against the code. Either the statement lacks a condition that the program really enforces, or you found a bug. **Report a bug; do not hide it behind a new hypothesis.** |
 | `gap NAME: PART` | Neither proved nor refuted. It names the part that is missing and often the product it lacks a fact about. | See below. |
 | `invalid statement …` | Lean rejects the statement itself. | Fix the type or name error on that line. |
