@@ -5,12 +5,12 @@ import Percolator.Oracles.Proofs.OracleAdapterCommon
 /-!
 # The Op 4 call that both oracle adapters make, and what a crank keeps around it
 -/
-namespace Percolator.Core.Proofs
-open Percolator.Core.Audit LeanSVM LeanSVM.Verify LeanSVM.Verify.CalleeLinkDepth
-open LeanSVM.Verify.CpiCommitAuto LeanSVM.Verify.CpiSlotEffect LeanSVM.Verify.CpiInvokeAuto
-open LeanSVM.Verify.LinkedCpiAuto LeanSVM.Verify.WireAuto.CpiBufAuto Percolator Percolator.Core
-open Percolator.Core.Impl Percolator.Audit Percolator.Core.Proofs.OpOutcomeLib
-open LeanSVM.Verify.SymExec Percolator.Oracles.Proofs
+namespace Percolator.Oracles.Proofs
+open Percolator.Core.Audit Percolator.Core.Proofs LeanSVM LeanSVM.Verify
+open LeanSVM.Verify.CalleeLinkDepth LeanSVM.Verify.CpiCommitAuto LeanSVM.Verify.CpiSlotEffect
+open LeanSVM.Verify.CpiInvokeAuto LeanSVM.Verify.LinkedCpiAuto LeanSVM.Verify.WireAuto.CpiBufAuto
+open Percolator Percolator.Core Percolator.Core.Impl Percolator.Audit
+open Percolator.Core.Proofs.OpOutcomeLib LeanSVM.Verify.SymExec
 
 /-- The accounts and keys of the call: two accounts apart in account memory, with different keys,
 and Core as the program. -/
@@ -361,4 +361,4 @@ theorem Keeps.clock : Keeps HostEq OracleAdapter.getClockSlotAndTs := by
   all_goals cases h
   all_goals exact ⟨rfl, rfl, rfl⟩
 
-end Percolator.Core.Proofs
+end Percolator.Oracles.Proofs

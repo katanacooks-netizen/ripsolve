@@ -161,7 +161,7 @@ def pull(bs, names):
 lib = [(p, body(p)) for p in ('lean/Ripsolve.lean', 'lean/RipsolveTx.lean', 'lean/RipsolveCompute.lean')]
 S = {r: split(r) for r in ROW}
 cpiS, S['CpiRow'] = pull(S['CpiRow'][2], ['OracleFundingAndSnapCpi']), S['CpiRow']
-crS = pull(S['Cranks'][2], ['linkedHandler', 'CrankObeysOracleRules'])
+crS = pull(S['Cranks'][2], ['linkedHandler', 'CrankObeysOracleRules', 'AdapterCrankObeysRules', 'EwmaCrankObeysRules'])
 
 def write(path, imports, doc, opens, blocks, ns='Percolator.Core.Audit'):
     ops, seen = [], []
@@ -171,7 +171,7 @@ def write(path, imports, doc, opens, blocks, ns='Percolator.Core.Audit'):
             if w not in seen and w != ns: seen.append(w)
     text = '\n'.join(f'import {i}' for i in dict.fromkeys(imports)) + f'\n\n/-!\n{doc}\n-/\nnamespace {ns}\n'
     text += 'open ' + ' '.join(seen) + '\n\n' + ''.join(('\n' if b in TIGHT and i else '\n\n' if i else '') + b for i, b in enumerate(blocks)) + f'\n\nend {ns}\n'
-    text = fold(text.replace('Ripsolve.', 'OpOutcomeLib.'))
+    text = fold(text.replace('Ripsolve.', 'OpOutcomeLib.').replace(' ok_cond_unit,', ''))
     os.makedirs(os.path.dirname('pr/' + path), exist_ok=True)
     open('pr/' + path, 'w').write(text)
     long = [i + 1 for i, l in enumerate(text.split('\n')) if len(l) > W]
@@ -180,14 +180,14 @@ def write(path, imports, doc, opens, blocks, ns='Percolator.Core.Audit'):
 PN = 'Percolator.Core.Proofs'
 stmt = A + 'OpOutcome.lean'
 si, so, sb = S['OpOutcome']
-write(stmt, si + ['LeanSVM.Verify.CpiSlotEffect', 'LeanSVM.Verify.CalleeLinkDepth', 'LeanSVM.Verify.CpiCommitAuto', 'LeanSVM.Verify.LinkedCpiAuto', 'Percolator.Oracles.Audit.OraclesAll'],
+write(stmt, si + ['LeanSVM.Verify.CpiSlotEffect', 'LeanSVM.Verify.CalleeLinkDepth', 'LeanSVM.Verify.CpiCommitAuto', 'LeanSVM.Verify.LinkedCpiAuto', 'Percolator.Oracles.Audit.EwmaOracle'],
       '# The exact outcome of a Core op\n\n`OpOutcome` is written once. Its Op 4 and Op 14 instances, and the Op 4 funding rules for a transaction,\nfor any caller through CPI, and for a successful crank of either oracle adapter.\nStatements only.',
-      so + ['open LeanSVM.Verify.CalleeLinkDepth LeanSVM.Verify.CpiCommitAuto LeanSVM.Verify.CpiSlotEffect LeanSVM.Verify.CpiInvokeAuto LeanSVM.Verify.LinkedCpiAuto'],
+      so + ['open LeanSVM.Verify.CalleeLinkDepth LeanSVM.Verify.CpiCommitAuto LeanSVM.Verify.CpiSlotEffect LeanSVM.Verify.CpiInvokeAuto LeanSVM.Verify.LinkedCpiAuto', 'open Percolator.Oracles.Audit'],
       sb + cpiS[0] + crS[0])
 users = '\n'.join(open(f'rows/{r}.lean').read() for r in ROW)
 used = [closure([b for _, (_, bs) in lib for b in bs], users)][0]
-comp = [b for b in used if b in lib[2][1][1]]
-byts = [b for b in used if b not in comp]
+comp = [b for b in used if b in lib[2][1][1] and name(b) != 'ok_cond_unit']     # no proof here uses it
+byts = [b for b in used if b not in lib[2][1][1]]
 LN = 'Percolator.Core.Proofs.OpOutcomeLib'
 LO = ['open LeanSVM LeanSVM.Verify LeanSVM.Verify.HandlerContract LeanSVM.Verify.DslEvent']
 write(P + 'OpOutcomeWords.lean', ['LeanSVM.Verify.DslEvent', 'LeanSVM.Verify.HandlerCpiWriteback', 'LeanSVM.Verify.ConstructiveChainAuto', 'Lean.Elab.Tactic'],
@@ -197,12 +197,12 @@ write(P + 'OpOutcomeCompute.lean', ['LeanSVM.Verify.DslBranch', 'LeanSVM.Verify.
       '# A checked computation as one formula over exact numbers\n\nIt names no program.', CO,
       [b for b in lib[2][1][1] if b in comp or b.startswith('variable')], LN)
 def nb(r): return S[r][2]
-def go(path, deps, rs, doc, blocks=None):
+def go(path, deps, rs, doc, blocks=None, ns=PN):
     imps = [module(d) for d in deps] + [i for r in rs for i in S[r][0]]
-    write(path, imps, doc, ['open Percolator.Core.Audit'] + [o for r in rs for o in S[r][1]], blocks or [b for r in rs for b in nb(r)], PN)
+    write(path, imps, doc, ['open Percolator.Core.Audit' + (' ' + PN if ns != PN else '')] + [o for r in rs for o in S[r][1]], blocks or [b for r in rs for b in nb(r)], ns)
 go(P + 'OpOutcomeKit.lean', [stmt, P + 'OpOutcomeWords.lean'], ['OutcomeKit'], "# From a handler's exact behaviour to `OpOutcome`\n\nWritten once; it names no op.")
 go(P + 'OpOutcomeOracleCompute.lean', [stmt, P + 'OpOutcomeCompute.lean'], ['OracleCompute'], '# Op 4: what `oracleCompute` does, in exact numbers\n\nIt is about the computation alone, however the program was entered.')
 go(P + 'OpOutcomeInstances.lean', [P + 'OpOutcomeKit.lean', P + 'OpOutcomeOracleCompute.lean'], ['Instances', 'Rows'], '# `OpOutcome` of Op 4 and Op 14, and the Op 4 funding rules\n\nWith a transaction that exercises the rounding.')
 go(P + 'OpOutcomeCpi.lean', [P + 'OpOutcomeInstances.lean'], ['CpiEntry', 'CpiRow'], '# A handler entered through CPI, and the Op 4 funding rules for any caller', nb('CpiEntry') + cpiS[1])
-go(O + 'OracleCrankCall.lean', [P + 'OpOutcomeCpi.lean'], ['AdapterCall', 'CrankKit'], '# The Op 4 call that both oracle adapters make, and what a crank keeps around it')
-go(O + 'OracleCrankRules.lean', [O + 'OracleCrankCall.lean'], ['Cranks'], '# A successful crank of either oracle adapter obeys the Op 4 rules', crS[1])
+go(O + 'OracleCrankCall.lean', [P + 'OpOutcomeCpi.lean'], ['AdapterCall', 'CrankKit'], '# The Op 4 call that both oracle adapters make, and what a crank keeps around it', ns='Percolator.Oracles.Proofs')
+go(O + 'OracleCrankRules.lean', [O + 'OracleCrankCall.lean'], ['Cranks'], '# A successful crank of either oracle adapter obeys the Op 4 rules', crS[1], 'Percolator.Oracles.Proofs')

@@ -31,14 +31,6 @@ theorem ok_test {p : Prop} [Decidable p] (m : Scalar α) (a : α) (e : UInt64) (
     Ok m Q ↔ p ∧ Q a := by
   simp only [Ok, h, succeeds_test]
   exact ⟨fun ⟨_, ⟨hp, rfl⟩, q⟩ => ⟨hp, q⟩, fun ⟨hp, q⟩ => ⟨a, ⟨hp, rfl⟩, q⟩⟩
-/-- A conditional check in the middle: what follows is stated once. -/
-theorem ok_cond_unit (c : Bool) (m n : Scalar Unit) {Q : Unit → Prop} : Ok (condScalar c m n) Q ↔
-    ((c = true → Ok m fun _ => True) ∧ (c = false → Ok n fun _ => True)) ∧ Q () := by
-  have u (m : Scalar Unit) : Ok m Q ↔ Ok m (fun _ => True) ∧ Q () :=
-    ⟨fun ⟨_, h, q⟩ => ⟨⟨(), h, trivial⟩, q⟩, fun ⟨⟨_, h, _⟩, q⟩ => ⟨(), h, q⟩⟩
-  cases c
-  · simp only [ok_cond, Bool.false_eq_true, false_implies, true_and, forall_const]; exact u n
-  · simp only [ok_cond, Bool.true_eq_false, false_implies, and_true, forall_const]; exact u m
 variable {Q : UInt64 → Prop}
 theorem ok_add (a b : UInt64) : Ok (Scalar.add a b) Q ↔ a.toNat + b.toNat < 2 ^ 64 ∧ Q (a + b) :=
     ok_test _ _ _ rfl
@@ -54,8 +46,8 @@ theorem ok_mulDivCeil (a b d : UInt64) : Ok (mulDivCeil a b d) Q ↔
 
 /-- Turn `(compute ..).eval = .ok r` into one formula. -/
 macro "compute_iff" "[" ds:ident,* "]" : tactic => `(tactic|
-  simp only [$[$ds:ident],*, ok_eq, ok_bind, ok_pure, ok_pure', ok_require, ok_cond_unit, ok_cond,
-      and_true, implies_true, ok_add, ok_sub, ok_mul, ok_mulDiv, ok_mulDivCeil,
+  simp only [$[$ds:ident],*, ok_eq, ok_bind, ok_pure, ok_pure', ok_require, ok_cond, and_true,
+      implies_true, ok_add, ok_sub, ok_mul, ok_mulDiv, ok_mulDivCeil,
     Bool.and_eq_true, Bool.or_eq_true, Bool.and_eq_false_iff, Bool.or_eq_false_iff, beq_iff_eq,
         bne_iff_ne, decide_eq_true_eq, decide_eq_false_iff_not, beq_eq_false_iff_ne,
     UInt64.toNat_ofNat'])

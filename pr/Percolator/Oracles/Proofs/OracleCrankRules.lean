@@ -6,13 +6,13 @@ import Percolator.Oracles.Proofs.EwmaOracleCrank
 /-!
 # A successful crank of either oracle adapter obeys the Op 4 rules
 -/
-namespace Percolator.Core.Proofs
-open Percolator.Core.Audit LeanSVM LeanSVM.Verify LeanSVM.Verify.HandlerContract
-open LeanSVM.Verify.SymExec LeanSVM.Verify.CalleeLinkDepth LeanSVM.Verify.CpiCommitAuto
-open LeanSVM.Verify.CpiInvokeAuto LeanSVM.Verify.WireAuto.CpiBufAuto
+namespace Percolator.Oracles.Proofs
+open Percolator.Core.Audit Percolator.Core.Proofs LeanSVM LeanSVM.Verify
+open LeanSVM.Verify.HandlerContract LeanSVM.Verify.SymExec LeanSVM.Verify.CalleeLinkDepth
+open LeanSVM.Verify.CpiCommitAuto LeanSVM.Verify.CpiInvokeAuto LeanSVM.Verify.WireAuto.CpiBufAuto
 open LeanSVM.Verify.AccountHeaderTactic LeanSVM.Verify.TxCommitFrame LeanSVM.Verify.CpiSlotEffect
 open LeanSVM.Verify.LinkedCpiAuto Percolator Percolator.Core.Impl Percolator.Audit
-open Percolator.Oracles.Proofs Percolator.Oracles.Audit
+open Percolator.Oracles.Audit
 
 /-- What the adapter's one call gives, from any state that has the call's accounts in place. -/
 def CallGives (H : VerifyCpiHandler) (mkt auth prog : AccountView) (pid : Pubkey) (s u : SvmState) :
@@ -270,9 +270,6 @@ theorem computeCrankStep_state (a b c d e f g : UInt64) (h : Bool) : StateEq
   dsimp only
   state_eq
 
-theorem Reaches.fail {R C : SvmState → SvmState → Prop} {α : Type} (e : UInt64) : Reaches R C
-    (SolanaM.fail e : SolanaM α) := fun _ _ _ run => by cases run
-
 theorem Keeps.own64 {lo : Ptr} {n : Nat} {o v : UInt64} (cap : lo.toNat + n ≤ 2 ^ 64)
     (h : o.toNat + 8 ≤ n) : Keeps (Around lo n) (LeanSVM.storeU64 lo o v) := by
   have e := u64_add_toNat_noWrap (a := lo) (b := o) (by omega)
@@ -287,7 +284,6 @@ syntax "around_call " term ", " term : tactic
 macro_rules | `(tactic| around_call $gives, $cap) => `(tactic| repeat' (first
   | with_reducible exact Keeps.own64 $cap (by decide)
   | with_reducible exact Keeps.own8 $cap (by decide)
-  | with_reducible exact Reaches.fail _
   | with_reducible exact Keeps.fail _
   | with_reducible exact Keeps.pure around_carries _
   | with_reducible exact Reaches.call around_carries fun _ _ _ run => $gives run
@@ -362,8 +358,7 @@ theorem crankCorePre_host (input : Ptr) : Keeps HostEq (crankCorePre input) := b
     | with_reducible apply Keeps.ite | split)
 
 set_option maxHeartbeats 1000000 in
-theorem adapterCrank_obeys : CrankObeysOracleRules OracleAdapter.dispatch (fun d =>
-    (readAdapter d).market) (fun d => (readAdapter d).percProg) := by
+theorem adapterCrank_obeys : AdapterCrankObeysRules := by
   intro c pid ms sg ix reg depth fb stack linked post hB pos op run
   obtain ⟨adp, mkt, feed, pda, core, rest, _, hms, _, _, _, _, hm, _, _, own, _⟩ :=
       adapterCrankGuardAndClamp_proved c pid ms sg ix _ post hB pos op run
@@ -391,8 +386,7 @@ theorem adapterCrank_obeys : CrankObeysOracleRules OracleAdapter.dispatch (fun d
       call funded own
 
 set_option maxHeartbeats 1000000 in
-theorem ewmaCrank_obeys : CrankObeysOracleRules EwmaOracle.dispatch (fun d => (readEwma d).market)
-    (fun d => (readEwma d).percProg) := by
+theorem ewmaCrank_obeys : EwmaCrankObeysRules := by
   intro c pid ms sg ix reg depth fb stack linked post hB pos op run
   rw [ewo_dispatch_with_eq_op hB pos, op] at run
   replace run : EwmaOracle.handleCrank _ _ = _ := run
@@ -415,4 +409,4 @@ theorem ewmaCrank_obeys : CrankObeysOracleRules EwmaOracle.dispatch (fun d => (r
       (getClockSlotAndTs_stackSp_of_serializeTx clk)
     (getClockSlotAndTs_ok_of_serializeTx clk).2.2 before after call funded own
 
-end Percolator.Core.Proofs
+end Percolator.Oracles.Proofs
