@@ -71,7 +71,8 @@ theorem oracle_put {d : ByteArray} (sz : d.size = 464) (slot price prem kS kL : 
   simp only [Market.readBytes, Market.mk.injEq]
   record_put 464, h
 
-theorem updateOracle_spec : HandlerSpec updateOracleHandler (fun x slot => let pre := Market.readBytes (x.acct 0).data
+theorem updateOracle_spec : HandlerSpec updateOracleHandler (fun x slot =>
+      let pre := Market.readBytes (x.acct 0).data
       ActiveMarket x ∧ x.signer 1 = true ∧ pre.oracleAuth = x.key 1 ∧ 18 ≤ x.ix.size ∧ OracleRulesHold slot x.ix pre ∧ OracleFits slot x.ix pre)
     (fun x slot => OracleEffect slot x.ix)
     [Market.kLongOff, Market.kShortOff, Market.premiumEwmaOff, Market.markPriceOff, Market.lastOracleSlotOff] where
@@ -132,7 +133,8 @@ theorem windDown_put {d : ByteArray} (sz : d.size = 464) :
   simp only [UInt64.reduceToNat]
   named_fields 464, h
 
-theorem startWindDown_spec : HandlerSpec startWindDownHandler (fun x slot => let pre := Market.readBytes (x.acct 0).data
+theorem startWindDown_spec : HandlerSpec startWindDownHandler (fun x slot =>
+      let pre := Market.readBytes (x.acct 0).data
       ActiveMarket x ∧ pre.lastOracleSlot.toNat + pre.maxStaleness.toNat < slot.toNat)
     (fun _ _ pre post => post = { pre with status := STATUS_WINDDOWN }) [0] where
   enabled x slot sz tag := by

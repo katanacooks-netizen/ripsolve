@@ -1,0 +1,23 @@
+Title: Op 4 funding and rounding rules: exact outcome, any CPI caller, both oracle cranks (#333 B5)
+
+Restores two rows that ca1d7ab removed:
+- TypedOpenOwnerScopedNi.oracle_funding_and_snap_rule
+- TypedCoreExactRules.handleUpdateOracle_funding_and_snap
+
+Statements are in one file, Percolator/Audit/OpOutcome.lean (265 lines). Proofs are in 8 files (2366 lines).
+
+What is proved, each over the compiled `Core.dispatch`, with propext, Classical.choice and Quot.sound only:
+- updateOracleOutcome, startWindDownOutcome: Op 4 and Op 14 as instances of one statement, `OpOutcome`. It says exactly when the op succeeds, what it writes, and that a failed op changes no account. Too few accounts and forbidden duplicates fail.
+- oracleFundingAndSnap: every successful Op 4 transaction obeys the old `OracleRules`. No premise on the account list.
+- oracleFundingAndSnapCpi: the same for an Op 4 that any program calls through CPI.
+- adapterCrank_obeys, ewmaCrank_obeys: a successful crank of OracleAdapter or EwmaOracle changes its market only as `OracleRules` allows.
+- OracleWitness.outcome: a kernel-checked Op 4 transaction with open positions where both divisions round.
+
+Limits:
+- The CPI statement assumes the called accounts lie apart in memory (`CpiSlotsGeom`). Core rejects market = authority, so this leaves out only calls that repeat an account after the first two.
+- The crank statement is asked when the program at the configured id is Core and the market holds lamports. It says that some instruction bytes satisfy the rules; it does not tie the price in them to the feed.
+- There is no kernel-checked witness for a crank. One adapter crank with Core behind the CPI was run in Lean's interpreter and succeeded: price 100 to 102, longs +6671293333, shorts -3335646667 (10/30 rounded down, 10/60 rounded up).
+
+`HandlerSpec.of_cpi`, `HandlerSpec.of_call` and `OpOutcome.of_handler` name no op. `validates_state` could move to lean-svm.
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)

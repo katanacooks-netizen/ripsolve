@@ -10,15 +10,20 @@ open LeanSVM.Verify.LinkedCpiAuto LeanSVM.Verify.ExitViewAuto
 open Percolator Percolator.Core Percolator.Core.Impl Percolator.Audit Ripsolve
 
 /-- An Op 4 call by any program obeys the old `OracleRules`: `accts` are the accounts the call names, in order, and `CpiSlotsGeom` says
-they lie apart in the caller's memory. The market's bytes are read in the caller's memory, before the call and after it returned. -/
+they lie apart in the caller's memory. The market's bytes are read in the caller's memory, before the call and after it returned.
+Two different accounts always lie apart, and Core rejects a call whose market and authority are the same account. So `CpiSlotsGeom` leaves out only
+a call that repeats an account after those two. -/
 def OracleFundingAndSnapCpi : Prop :=
-  ∀ (reg : ProgramRegistry) (depth : Nat) (fb : VerifyCpiFullHandler) (stack : List Pubkey) (linked : List (List UInt8)) (pid : Pubkey)
-    (call : CpiCallArgs) (s t : SvmState) (accts : List CpiAccountInfo) (views : List AccountView),
+  ∀ (reg : ProgramRegistry) (depth : Nat) (fb : VerifyCpiFullHandler) (stack : List Pubkey)
+    (linked : List (List UInt8)) (pid : Pubkey) (call : CpiCallArgs) (s t : SvmState)
+    (accts : List CpiAccountInfo) (views : List AccountView),
     let inv := call.inv s
     let ix := memBytes s.mem inv.dataPtr inv.dataLen.toNat
-    CpiStep call 0 s t → s.cpiHandler = (fun m i => (depthCpiFullHandler reg (depth + 1) fb stack linked m i).1) →
+    CpiStep call 0 s t →
+    s.cpiHandler = (fun m i => (depthCpiFullHandler reg (depth + 1) fb stack linked m i).1) →
     reg pid = some Core.dispatch → isProgInv pid s.mem inv →
-    resolveCpiInfos s.mem inv = some accts → CpiSlotsGeom accts views → (∀ a ∈ accts, a ∈ inv.infos) →
+    resolveCpiInfos s.mem inv = some accts → CpiSlotsGeom accts views →
+    (∀ a ∈ accts, a ∈ inv.infos) →
     0 < ix.size → byteArrayRead ix 0 = IxOp.updateOracle →
     ∃ mkt auth rest, accts = mkt :: auth :: rest ∧
       OracleRules s.slot ix (Market.readBytes (memBytes s.mem mkt.dataPtr mkt.dataLen.toNat))

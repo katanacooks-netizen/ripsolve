@@ -145,7 +145,7 @@ def StartWindDownOutcome : Prop :=
     (fun x c after => MarketEffect (fun pre post => post = { pre with status := STATUS_WINDDOWN }) x c after)
     ⟨fun x => [x.key 0], fun x k => if k = x.key 0 then [0] else []⟩
 
-/-! ## 3. The two old rows -/
+/-! ## 3. The Op 4 funding rules: the two rows that ca1d7ab removed -/
 
 /-- Old `OracleRules`, same formulas (`s.slot` is `slot`, reads of `s` at `ix.ptr + i` are reads of `ix` at `i`). -/
 def OracleRules (slot : UInt64) (ix : ByteArray) (pre post : Market) : Prop :=
@@ -159,7 +159,8 @@ def OracleRules (slot : UInt64) (ix : ByteArray) (pre post : Market) : Prop :=
     (pre.oiLong == 0 && pre.oiShort == 0 && pre.rawBasisLong == 0 && pre.rawBasisShort == 0)
     pre.fundingCfg (slot - pre.lastOracleSlot) pre.premiumEwma
   let fundingRateCap := pre.markPrice.toNat *
-      (((pre.fundingCfg >>> 32) &&& 0xFFFF).toNat * 100 * min (slot - pre.lastOracleSlot).toNat 720000) /
+      (((pre.fundingCfg >>> 32) &&& 0xFFFF).toNat * 100 *
+        min (slot - pre.lastOracleSlot).toNat 720000) /
       (POS_SCALE.toNat * SLOTS_PER_8H.toNat)
   pre.lastOracleSlot < slot ∧ 0 < price.toNat ∧ price ≤ MAX_PRICE ∧
     post.markPrice = price ∧ post.lastOracleSlot = slot ∧
@@ -170,13 +171,14 @@ def OracleRules (slot : UInt64) (ix : ByteArray) (pre post : Market) : Prop :=
     (¬ empty ∧ pre.fundingCfg ≠ 0 → funding.toNat ≤ fundingRateCap) ∧
     KUpdate pre net.1 net.2 post.kLong post.kShort ∧
     { post with
-      kLong := pre.kLong, kShort := pre.kShort, markPrice := pre.markPrice, lastOracleSlot := pre.lastOracleSlot } =
+      kLong := pre.kLong, kShort := pre.kShort, markPrice := pre.markPrice
+      lastOracleSlot := pre.lastOracleSlot } =
         { pre with premiumEwma := premium }
 
 /-- Both rows: a successful Op 4 obeys `OracleRules`. No premise on the account list. -/
 def OracleFundingAndSnap : Prop :=
-  ∀ c pid ms sg ix, AgaveTxBounds c ms sg ix → Live c ms → 0 < ix.size → byteArrayRead ix 0 = IxOp.updateOracle →
-    coreOk c pid ms sg ix = true →
+  ∀ c pid ms sg ix, AgaveTxBounds c ms sg ix → Live c ms →
+    0 < ix.size → byteArrayRead ix 0 = IxOp.updateOracle → coreOk c pid ms sg ix = true →
     ∃ mkt auth rest pre post, ms = mkt :: auth :: rest ∧ c.accts mkt.key = some pre ∧
       (runCore c pid ms sg ix).accts mkt.key = some post ∧
       OracleRules c.slot ix (Market.readBytes pre.data) (Market.readBytes post.data)
