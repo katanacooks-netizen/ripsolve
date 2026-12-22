@@ -4,6 +4,7 @@ import LeanSVM.Verify.DslSubWordAndSize
 namespace Percolator.Tiny
 open LeanSVM LeanSVM.Input
   LeanSVM.Verify
+open LeanSVM.Verify.Query
 
 def same_helper (p : Ptr) : SolanaM Unit := do
   let a ← loadU64 p 8
@@ -44,7 +45,7 @@ def checked (p : Ptr) : SolanaM UInt64 := do
   let a ← loadU64 p OTHER
   SolanaM.require (a == 1) 8
   pure a
-def rewritten (p : Ptr) : SolanaM UInt64 := do
+def rewritten (p : Ptr) (e : UInt64 := 8) : SolanaM UInt64 := do
   let a ← loadU64 p OTHER
   SolanaM.require (a == 1) 8
   pure a

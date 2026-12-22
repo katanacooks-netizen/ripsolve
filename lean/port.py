@@ -117,11 +117,15 @@ class Repo:
 def test_file(out, i, module, f, c, args_of):
     """The test file of one definition: today's version equals the text of c, from file f at REV. False if c has not the form for it."""
     src = f.lines[c['line'] - 1:c['end']]; n = c['name'].split('.')[-1]; k = next(k for k, l in enumerate(src) if re.search(rf'\b(def|abbrev)\s+(\S*\.)?{re.escape(n)}\b', l))
-    j = k
-    while j < len(src) and not re.search(r':=(?! *\S.*\) *:)', src[j]): j += 1
-    if j == len(src): return False
-    head = ' '.join(re.sub(r'\s--.*', '', x).strip() for x in src[k:j]); at = src[j].index(':=') if ':=' in src[j] else 0
-    head = (head + ' ' + src[j][:at].strip()).strip(); rest = src[j][at + 2:].strip()
+    # the body starts at the first `:=` outside brackets: a default argument has one too
+    code = f.code[c['line'] - 1:c['end']]; depth, j, at = 0, None, 0
+    for n0, l in enumerate(code[k:], k):
+        for m in re.finditer(r'[(\[{⦃]|[)\]}⦄]|:=', l):
+            if m[0] != ':=': depth += 1 if m[0] in '([{⦃' else -1
+            elif depth == 0: j, at = n0, m.start(); break
+        if j is not None: break
+    if j is None: return False
+    head = ' '.join(x.strip() for x in [*code[k:j], code[j][:at]]).strip(); rest = src[j][at + 2:].strip()
     sig = re.match(rf'.*?\b(?:def|abbrev)\s+(\S*\.)?{re.escape(n)}\b\s*((?:[({{\[].*[)}}\]])?)\s*:\s*(.+)$', head)
     if not sig: return False
     body, code = src[j + 1:], f.code[c['line'] + j:c['end']]
@@ -244,9 +248,9 @@ def collect(d, out, *names):
         else: keep.append(n); keep += [h for h in seen if h in proofs and h not in keep]; print(f'same {n}')
     done = [n for n in names if n in keep]
     if not done: return 1
-    space = read(done[0] + '.space'); text = '/- Written by ripsolve port.sh: ported handlers equal their text before the port. -/\n' + read(done[0] + '.top') + '\n' + HELPERS + '\n\n' + '\n\n'.join(proofs[n] for n in done) + f'\n\nend {space}\n'
+    space = read(done[0] + '.space'); text = '/- Written by ripsolve port.sh: ported handlers equal their text before the port. -/\n' + '\n'.join(l for l in read(done[0] + '.top').split('\n') if l.startswith('import ')) + '\nnamespace PortEq\n' + HELPERS + '\nend PortEq\n\n' + '\n'.join(l for l in read(done[0] + '.top').split('\n') if not l.startswith('import ')) + '\n\n' + '\n\n'.join(proofs[n] for n in done) + f'\n\nend {space}\n'
     for h in keep:
-        if h not in names: text += '\n' + '\n'.join(l for l in read(h + '.top').split('\n') if not l.startswith('import ')) + f'\nopen {space}\n{proofs[h]}\nend {read(h + ".space")}\n'
+        if h not in names: text += '\n' + '\n'.join(l for l in read(h + '.top').split('\n') if not l.startswith('import ')) + f'\n{proofs[h]}\nend {read(h + ".space")}\n'
     os.makedirs(os.path.dirname(out), exist_ok=True); open(out, 'w').write(text)
     full = [read(n + '.space') + '.' + n.split('.')[-1] + '_eq' for n in keep]
     open(f'{d}/check.lean', 'w').write(text + '\n'.join(f'#print axioms {n}' for n in full) + '\n')

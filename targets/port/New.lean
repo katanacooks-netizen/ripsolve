@@ -3,6 +3,7 @@ import LeanSVM.Verify.DslSubWordAndSize
 namespace Percolator.Tiny
 open LeanSVM LeanSVM.Input
   LeanSVM.Verify
+open LeanSVM.Verify.Query
 
 def readBig (p : Ptr) : SolanaM UInt64 := do
   let a ← loadU64 p 8
@@ -49,7 +50,7 @@ def checked (p : Ptr) : SolanaM UInt64 := do
   let a ← loadU64 p OTHER
   pure a
 def isOne (a : UInt64) : SolanaM Unit := SolanaM.require (a == 1) 8
-def rewritten (p : Ptr) : SolanaM UInt64 := do
+def rewritten (p : Ptr) (e : UInt64 := 8) : SolanaM UInt64 := do
   let a ← loadU64 p OTHER
   isOne a
   pure a

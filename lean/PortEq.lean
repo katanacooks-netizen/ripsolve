@@ -106,7 +106,7 @@ def baseLemmas : Array Name := #[`LeanSVM.Verify.Query.run_bind, `LeanSVM.Verify
       `LeanSVM.Verify.Query.same, `LeanSVM.Verify.Query.Key.ptr, `LeanSVM.Verify.Query.size, `LeanSVM.Verify.Query.writable, `LeanSVM.Verify.Query.signer,
       `LeanSVM.Verify.Query.tag, `LeanSVM.Verify.Query.word, `LeanSVM.Verify.Query.byte, ``Fin.val_ofNat, ``Fin.val_zero, ``Fin.val_one, ``bind_assoc, ``pure_bind, ``ite_bind_eq, ``bind_done_eq, ``ge_zero_eq, ``ge_ofNat_zero_eq, ``decide_true, ``require_true_eq,
       `LeanSVM.Verify.DslEvent.verifiedBody, `LeanSVM.Writes.nil, `LeanSVM.Verify.DslBranch.condWrites, `LeanSVM.Verify.DslBranch.whenWrites, `LeanSVM.Verify.DslBranch.appendWrites] ++ slotLemmas
-def baseText (all : Array Name) : String := ", ".intercalate (all.map fun n => if n.getRoot == `PortEq then n.getString! else toString n).toList
+def baseText (all : Array Name) : String := ", ".intercalate (all.map toString).toList
 
 /-- Both sides state by state; `w` stands before the names of the helpers. -/
 def byState (w : String) : String :=
@@ -179,7 +179,7 @@ elab "port_eq" : tactic => do
   match Parser.runParserCategory (← getEnv) `tactic (byState "PortEq.") with
   | .error e => throwError e
   | .ok t => evalTactic t
-  if (← getGoals).isEmpty then say (script.push (byState ""))
+  if (← getGoals).isEmpty then say (script.push (byState "PortEq."))
   else
     throwError "port_eq: the two sides differ\n{← firstDiff (← getMainGoal)}"
 end PortEq
