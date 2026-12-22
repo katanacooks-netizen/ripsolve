@@ -1,0 +1,67 @@
+---
+name: ripsolve
+description: Prove Lean 4 theorems about 64-bit and natural-number arithmetic (fees, shares, rounding, payouts, caps, overflow, percolator-lean and lean-svm `Scalar` computations) without writing the proof. Use it when a theorem in a percolator-lean checkout says something about what a computation returns or how large it is, before trying `omega`, `grind`, `simp` or a hand-written proof, and to check whether such a statement is false.
+---
+
+# ripsolve
+
+You write the statement and end it with `by ripsolve`. The tool finds the proof with sample runs and z3, writes it out as a Lean script, and Lean checks it. If the statement is false, you get inputs that break it. **Never write or edit the proof yourself.**
+
+## Run
+
+Once per clone (needs Linux with systemd, cargo, python3 and elan with Lean 4.36.0):
+
+    .claude/skills/ripsolve/prove.sh setup
+
+Then:
+
+    .claude/skills/ripsolve/prove.sh PROJECT FILE.lean [OUT.lean]
+
+`PROJECT` is a percolator-lean checkout where the modules that `FILE` imports are already built with `lake build`. The default output is `FILE.proved.lean`. If the helper module `Percolator/Verify/Ripsolve.lean` is missing there, the script says how to add it.
+
+`FILE.lean` holds one or more theorems:
+
+```lean
+import Percolator.Verify.Ripsolve
+import Percolator.Core.Impl.AdminOpsDsl
+namespace Percolator.Verify.ClaimHaircut
+open Percolator.Core.Impl
+/-- A resolved winner is never paid more than they won. -/
+theorem claim_pays_at_most_pnl {lb posPnl num den pool totPnl dRes dCap cap slot pool' dRes' cap' dCap' totPnl' : UInt64}
+    (h : (claimCompute ((lb, posPnl, num, den), (pool, totPnl, dRes, dCap, cap)) slot).eval = .ok (pool', dRes', cap', dCap', totPnl'))
+    (hnd : num ≤ den) : cap'.toNat - cap.toNat ≤ posPnl.toNat := by ripsolve
+end Percolator.Verify.ClaimHaircut
+```
+
+## Read the answer
+
+There is one line per theorem. The output file is written only if all of them are `ok` (exit code 0).
+
+| Answer | Meaning | What to do |
+|---|---|---|
+| `ok NAME` | Proved. Lean accepted it with the three standard axioms. | Use the output file as it is. |
+| `false NAME: PART at x = …` | `PART` fails for these inputs. | Check the inputs against the code. Either the statement lacks a condition that the program really enforces, or you found a bug. **Report a bug; do not hide it behind a new hypothesis.** |
+| `gap NAME: PART` | Neither proved nor refuted. It names the part that is missing and often the product it lacks a fact about. | See below. |
+| `invalid statement …` | Lean rejects the statement itself. | Fix the type or name error on that line. |
+| `… UNSUPPORTED …` | The statement uses something that the tool cannot read; nothing in the file was judged. | Restate it as arithmetic or move it to another file. |
+
+On a gap, try in this order, at most three times:
+1. State the missing fact as its own theorem above, also `by ripsolve`. If it is `ok`, add it as a hypothesis of the main statement and discharge it with a one-line theorem that applies both.
+2. Split the statement so that each theorem has one claim.
+3. Stop and report the gap line. Do not switch to a long hand-written proof without saying so.
+
+## Write statements that are worth proving
+
+- **Name the program's own definitions** (`claimCompute`, `insDepositMintNat`). A formula copied into the statement proves nothing about the program.
+- Add a hypothesis only if the program guarantees it. When the proof is `ok`, remove each hypothesis in turn and run again; keep only those that are needed.
+- State results over `.toNat`, so that wrap-around at 2^64 cannot make a claim true by accident.
+- One plain-English sentence above each theorem. A human reviews the statement, never the proof.
+- Do not weaken a statement just to get `ok`.
+
+## What it can and cannot do
+
+- **Can:** `UInt64`, `UInt8`, `Bool` and `Nat` with `+ - * / %`, min, max, comparisons, if-then-else, `∧ ∨ ¬ → ↔`, lean-svm `Scalar` computations (`.eval = .ok …`), products and rounded division.
+- **Cannot:** induction, lists, sums and traces of many transactions, statements about account bytes or whole transactions, `∃`. For some claims with products of three or more unknowns it reports a gap.
+- Typical time is 3 to 15 seconds, and one to two minutes for a large computation. Runs in the same clone wait for each other, so put related theorems in one file.
+
+The other commands (`ripsolve PROGRAM feed …`) search for invariants over hand-copied rules in `programs/*.lp`. They are experimental and their answers are not Lean proofs.
