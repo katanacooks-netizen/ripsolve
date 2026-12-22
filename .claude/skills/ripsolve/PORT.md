@@ -27,5 +27,6 @@ assume), the order of stores.
 How it works: both versions are walked action by action. The same action on both sides is stepped over without looking inside, a name is unfolded only
 where the two differ, and what follows an `if` is compared once, not once per branch. A stopped run takes its Lean processes with it.
 
-Checked on real ports: the five Reward handlers, four of Insurance, EWMA `Init`. Still open: the oracle adapter's `Crank` (out of time), EWMA `Crank` and
-`TriggerSettle` (a byte stored as part of a word), Incentives `InitEpochPool` (reads `cfg`'s key before the stores, not after the first one). `targets/port/run.sh PROJECT` tests this tool.
+Checked on real ports: the five Reward handlers, four of Insurance, both of the oracle adapter, EWMA `Init`; none takes more than half a minute. Still open:
+EWMA `Crank` and `TriggerSettle` (a byte stored as part of a word), Incentives `InitEpochPool` (reads `cfg`'s key before the stores, not after the first
+one). `targets/port/run.sh PROJECT` tests this tool.

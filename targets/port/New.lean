@@ -87,4 +87,34 @@ def open_errorCode (p : Ptr) : SolanaM Unit := do
 def open_notation (p : Ptr) : SolanaM Unit := do
   let a ← loadU64 p FIELD
   storeU64 p 16 a
+
+def pair (p : Ptr) : SolanaM (UInt64 × UInt64) := do
+  let a ← loadU64 p 8
+  let b ← loadU64 p 24
+  return (a, b)
+
+/-- What follows an `if` is in another function here, and the last store comes after all of it. -/
+def firstPart (p : Ptr) (n : UInt64) : SolanaM UInt64 := do
+  let (a, b) ← pair p
+  if n > 1 then
+    SolanaM.require (a > 5) 7
+  let mut c := a
+  if n > 2 then
+    c := b
+  if n > 3 then
+    storeU64 p 32 c
+  return c
+def same_continuation (p : Ptr) (n : UInt64) : SolanaM Unit := do
+  let c ← firstPart p n
+  storeU64 p 16 c
+
+/-- Without the check that follows the `if`. -/
+def secondPart (p : Ptr) (n : UInt64) : SolanaM UInt64 := do
+  let (a, b) ← pair p
+  if n > 1 then
+    SolanaM.require (a > 5) 7
+  return b
+def open_continuation (p : Ptr) (n : UInt64) : SolanaM Unit := do
+  let b ← secondPart p n
+  storeU64 p 16 b
 end Percolator.Tiny

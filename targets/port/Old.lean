@@ -81,4 +81,27 @@ def open_errorCode (p : Ptr) : SolanaM Unit := do
 def open_notation (p : Ptr) : SolanaM Unit := do
   let a ← loadU64 p FIELD
   storeU64 p 16 a
+
+def pair (p : Ptr) : SolanaM (UInt64 × UInt64) := do
+  let a ← loadU64 p 8
+  let b ← loadU64 p 24
+  return (a, b)
+
+def same_continuation (p : Ptr) (n : UInt64) : SolanaM Unit := do
+  let (a, b) ← pair p
+  if n > 1 then
+    SolanaM.require (a > 5) 7
+  let mut c := a
+  if n > 2 then
+    c := b
+  if n > 3 then
+    storeU64 p 32 c
+  storeU64 p 16 c
+
+def open_continuation (p : Ptr) (n : UInt64) : SolanaM Unit := do
+  let (a, b) ← pair p
+  if n > 1 then
+    SolanaM.require (a > 5) 7
+  SolanaM.require (b == 1) 8
+  storeU64 p 16 b
 end Percolator.Tiny
