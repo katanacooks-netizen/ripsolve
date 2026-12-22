@@ -1,4 +1,4 @@
-import Percolator.Core.Proofs.OpOutcomeOracleCompute
+import Percolator.Core.Proofs.OpOutcomeOracleGenerated
 
 /-!
 # The oracle rules of the Audit file say the same as the rules in the shape of the code

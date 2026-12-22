@@ -2,11 +2,11 @@
 # pr/neg.sh   change one thing in Audit/OpOutcome.lean at a time; Lean must reject the unchanged proofs every time.
 # Uses our own 985b2dc copy, so it also works during a strict build. Work folder: .state/prneg.
 cd "$(dirname "$0")/.." && export PATH="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin:$PATH"
-N=$PWD/.state/prneg; [ -e "$N" ] || cp -rs "$PWD/.state/priv" "$N"; export LEAN_PATH=$N; A=pr/Percolator/Audit/OpOutcome.lean
+N=$PWD/.state/prneg; [ -e "$N" ] || cp -rs "$PWD/.state/priv" "$N"; export LEAN_PATH=$N; cp -f .state/prpriv/Percolator/Verify/Ripsolve.olean $N/Percolator/Verify/; A=pr/Percolator/Audit/OpOutcome.lean
 run() { systemd-run --user --scope -q -p MemoryMax=16G timeout 300 nice lean -j3 "$@"; }
 t() { name=$1; sed "$2" $A > $N/T.lean; [ "$name" != unchanged ] && cmp -s $A $N/T.lean && { echo "$name: EDIT DID NOT APPLY"; return; }
   run -o $N/Percolator/Audit/OpOutcome.olean $N/T.lean >$N/log 2>&1 || { echo "$name: statement does not type-check"; return; }
-  for f in OpOutcomeWords OpOutcomeCompute OpOutcomeKit OpOutcomeOracleCompute OpOutcomeOracleRules OpOutcomeInstances; do
+  for f in OpOutcomeWords OpOutcomeKit OpOutcomeOracleCompute OpOutcomeOracleGenerated OpOutcomeOracleRules OpOutcomeInstances; do
     run -o $N/Percolator/Core/Proofs/$f.olean pr/Percolator/Core/Proofs/$f.lean >$N/log 2>&1 && ! grep -q sorry $N/log || { echo "$name: rejected in $f: $(grep -m1 error $N/log | cut -c1-130)"; return; }
   done; echo "$name: ACCEPTED"; }
 t unchanged ''
