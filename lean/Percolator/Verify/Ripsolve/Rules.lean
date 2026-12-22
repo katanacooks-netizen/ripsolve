@@ -178,6 +178,17 @@ theorem rd_nonDup (h : At S hl ws room t) (i : Fin n) (e : UInt64) :
   refine (AccountView.requireNonDup_ok_iff ..).mpr ⟨?_, rfl⟩
   rw [← m, ← f.2 (slotp S i) (by rw [u64_add_0]; exact ⟨Nat.le_refl _, Nat.lt_succ_self _⟩)]
 
+/-- An address in the data of an account, counted from the start of the account. -/
+theorem in_data {p s o q : UInt64} (hp : p = s + o) (e : o = ABI.accDataOffset + q) : p = dataPtr s + q := by
+  rw [hp, e, ← u64_add_assoc]; rfl
+/-- The duplicate marker, read by hand. -/
+theorem rd_marker (h : At S hl ws room t) (i : Fin n) {p q : UInt64} (hp : p = slotp S i + q) (hq : q.toNat = 0) : rawLoadU8 p t = .ok ABI.nonDupMarker t := by
+  obtain rfl : q = 0 := UInt64.toNat_inj.mp hq
+  have f := h.hdr i 0 1 (by decide)
+  have m := (S.facts i.val (Nat.lt_of_lt_of_le i.isLt hl) i.isLt).marker
+  rw [hp, u64_add_0]
+  exact congrArg (SvmStep.ok · t) ((f.2 (slotp S i) (by rw [u64_add_0]; exact ⟨Nat.le_refl _, Nat.lt_succ_self _⟩)).trans m)
+
 /-- Key-sized operands of `pubkeyEq` and `pubkeyCopy`. -/
 theorem key_account (h : At S hl ws room t) (i : Fin n) : readPubkey t (keyPtr (slotp S i)) = (inp c ms sg ix pid hl).key i := by
   have f := h.hdr i ABI.accKeyOffset 32 (by decide)

@@ -120,7 +120,7 @@ partial def baseExpr (b : Base) : M Expr := do
   | .program => mkAppM ``TxSlotBundle.progIdPtr #[← mkAppM ``HandlerContract.StrictInput.Prefix.slots #[S]]
 
 /-- `p = base + offset`, with the offset term, its number if it is fixed, and the proof. -/
-partial def ptr (p : Expr) : M (Base × Expr × Expr) := do
+partial def ptrRaw (p : Expr) : M (Base × Expr × Expr) := do
   let p := p.consumeMData
   let whole (b : Base) : M (Base × Expr × Expr) := return (b, u64 0, ← mkAppM ``off0 #[p])
   match p.getAppFnArgs with
@@ -129,12 +129,12 @@ partial def ptr (p : Expr) : M (Base × Expr × Expr) := do
     whole (.slot k)
   | (``afterAccsPtr, _) => whole .after
   | (``AccountView.dataPtr, #[s]) =>
-    let (.slot k, o, _) ← ptr s | refuse "pointer" p
+    let (.slot k, o, _) ← ptrRaw s | refuse "pointer" p
     unless (← lit? o) == some 0 do refuse "pointer" p
     unless k < (← read).n do refuse "account beyond the given account count" p
     whole (.data k)
   | (``HAdd.hAdd, #[_, _, _, _, a, b]) =>
-    let (B, o, h) ← ptr a
+    let (B, o, h) ← ptrRaw a
     let o' ← mkAppM ``HAdd.hAdd #[o, b]
     if B == .after && (← lit? o) == some 0 && (← lit? b) == some 8 then return (.ix, u64 0, ← mkAppM ``off0 #[p])
     if B == .ix && (← lit? o) == some 0 && b.isAppOf ``UInt64.ofNat then if ← isDefEq b.appArg! (← mkAppM ``ByteArray.size #[(← read).ix]) then
@@ -145,8 +145,15 @@ partial def ptr (p : Expr) : M (Base × Expr × Expr) := do
     return (B, o', ← mkAppOptM ``add_off #[none, some b, none, none, some h])
   | (``Neg.neg, _) => refuse "pointer" p
   | _ => match ← unfoldDefinition? p with
-    | some p' => ptr (← clean p')
+    | some p' => ptrRaw (← clean p')
     | none => refuse "pointer" p
+
+def ptr (p : Expr) : M (Base × Expr × Expr) := do
+  let (b, o, h) ← ptrRaw p
+  if let .slot i := b then if let some k ← lit? o then if 88 ≤ k && i < (← read).n then
+    let q := u64 (k - 88)
+    return (.data i, q, ← mkAppM ``in_data #[h, ← mkDecideProof (← mkEq o (← mkAppM ``HAdd.hAdd #[mkConst ``ABI.accDataOffset, q]))])
+  return (b, o, h)
 
 /-! ### Facts -/
 
@@ -336,7 +343,7 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
     match b with
     | .slot i =>
       let l ← match w, k with
-        | 8, 8 => pure ``key_w0 | 8, 16 => pure ``key_w1 | 8, 24 => pure ``key_w2 | 8, 32 => pure ``key_w3
+        | 1, 0 => pure ``rd_marker | 8, 8 => pure ``key_w0 | 8, 16 => pure ``key_w1 | 8, 24 => pure ``key_w2 | 8, 32 => pure ``key_w3
         | _, _ => refuse "header field" m
       unless i < e.n do refuse "account beyond the given account count" m
       okVal (← mkAppM l #[now.h, ← fin i, hp, rflNat k])
@@ -830,4 +837,22 @@ elab_rules : command
         let k := o.getNat
         let ty ← mkEq (← mkAppM ``byteArrayRead #[ix, mkRawNatLit 0]) (mkApp3 (mkConst ``OfNat.ofNat [0]) (mkConst ``UInt8) (mkRawNatLit k) (.app (mkConst ``UInt8.instOfNat) (mkRawNatLit k)))
         withLocalDeclD `hop ty fun h => go (some (h, k))
+
+/-- `#read_cover N op k := prog`: the smallest number of accounts up to `N` with which the operation can be read, or what stops the reader. -/
+elab "#read_cover " most:num &"op" o:num " := " p:term : command => do
+  for n in [1:most.getNat + 1] do
+    let before ← get
+    modify fun s => { s with messages := {} }
+    let t0 ← IO.monoMsNow
+    let said ← try
+        Command.elabCommand (← `(#read_handler $(mkIdent (.mkSimple s!"cover{n}")) $(quote n) op $o := $p))
+        ((← get).messages.toList.filter (·.severity == .error)).mapM fun m => m.data.toString
+      catch e => pure [← e.toMessageData.toString]
+    if let some w := said.head? then
+      set before
+      if (w.splitOn "beyond the given account count").length > 1 && n < most.getNat then continue
+      logInfo m!"with {n} accounts: {w}"; return
+    let all ← (← get).messages.toList.mapM fun m => m.data.toString
+    set before
+    logInfo m!"COVERED with {n} accounts, {((← IO.monoMsNow) - t0) / 1000} s{if all.any fun w => (w.splitOn "NO refusal").length > 1 then ", no refusal lemma" else ""}"; return
 end Ripsolve.Any.Read
