@@ -106,6 +106,8 @@ partial def nameOf (x : Ctx) (e : Expr) (i : Nat) : MetaM Name := do
       if let some i ← acctNo x a then return .mkSimple s!"acc{i}_{w}"
     return other
   | (``Chain.slot, _) => return `slot
+  | (``Chain.unixTimestamp, _) => return `unix_time
+  | (``Chain.epoch, _) => return `epoch
   | _ => return other
 def val (x : Ctx) (e : Expr) (names : IO.Ref (Std.HashSet Name)) : N Expr := do
   if let some (_, v, _) := (← get).vals.find? (·.1 == e) then return v

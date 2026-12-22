@@ -54,6 +54,8 @@ def readName (known : Array (Nat × Name)) (e : Expr) : MetaM (Option Name) := d
   | (``Query.Inputs.writable, #[_, _, i]) => return nm (← no i) "writable"
   | (``Query.Inputs.pid, _) => return `programId
   | (``Chain.slot, _) => return `clock.slot
+  | (``Chain.unixTimestamp, _) => return `clock.unixTimestamp
+  | (``Chain.epoch, _) => return `clock.epoch
   | (``ChainAcct.owner, #[a]) => return nm (← of a) "owner"
   | (``ChainAcct.lamports, #[a]) => return nm (← of a) "lamports"
   | (``ByteArray.size, #[d]) =>
@@ -148,6 +150,7 @@ def stateWith (addresses : Array (Expr × String)) (x : Ctx) (names : Names) (pa
   let mut args : Array (Nat × String) := #[]
   let mut ixSize := 1
   let mut slot := 0
+  let mut clock : Array String := #[]
   let mut writable := Array.replicate n false
   let mut signer := Array.replicate n false
   let dataOf (d : Expr) : MetaM (Option Nat) := do if let (``ChainAcct.data, #[a]) := d.getAppFnArgs then acctNo x a else return none
@@ -156,6 +159,7 @@ def stateWith (addresses : Array (Expr × String)) (x : Ctx) (names : Names) (pa
     let e := if e.isAppOf ``UInt32.toNat || e.isAppOf ``UInt64.ofNat then e.appArg! else e
     match e.getAppFnArgs with
     | (``Chain.slot, _) => slot := v
+    | (``Chain.unixTimestamp, _) | (``Chain.epoch, _) => if v != 0 then clock := clock.push s!"{e.getAppFn.constName!.getString!} := {v}"
     | (``ByteArray.size, #[b]) => if b == x.ix then ixSize := max v ixSize else if let some i ← dataOf b then size := size.modify i (max v)
     | (``metaIsWritable, #[_, k]) => if let some i := x.keys.idxOf? k then writable := writable.set! i (v == 1)
     | (f, #[d, o]) =>
@@ -191,7 +195,7 @@ def stateWith (addresses : Array (Expr × String)) (x : Ctx) (names : Names) (pa
   let list (l : Array (Nat × String)) := ", ".intercalate (l.map fun (o, b) => s!"({o}, {b})").toList
   let each (f : Nat → Option String) := (List.range n).filterMap f
   return {
-    c := s!"world {slot} [\n      " ++ ",\n      ".intercalate (each fun i => some s!"\{ key := {key[i]!}, owner := {owner[i]!}, lamports := 1, data := bytesOf {size[i]!} [{list fields[i]!}] }") ++ "]"
+    c := (if clock.isEmpty then "" else "{ ") ++ s!"world {slot} [\n      " ++ ",\n      ".intercalate (each fun i => some s!"\{ key := {key[i]!}, owner := {owner[i]!}, lamports := 1, data := bytesOf {size[i]!} [{list fields[i]!}] }") ++ "]" ++ (if clock.isEmpty then "" else " with " ++ ", ".intercalate clock.toList ++ " }")
     pid := pid
     ms := "[" ++ ", ".intercalate (each fun i => some s!"⟨{key[i]!}, {writable[i]!}⟩") ++ "]"
     sg := "[" ++ ", ".intercalate (each fun i => if signer[i]! then some key[i]! else none) ++ "]"

@@ -808,18 +808,35 @@ theorem bind_alloc {f : Ptr → SolanaM Unit} (h : At S H hl ws room t) {sz : UI
   obtain ⟨p, t', e, a, b, u, m, q⟩ := alloc h al r m8
   show Sim S H hl (match stackAlloc sz t with | .ok a s => f a s | .err e s => .err e s) T
   rw [e]; exact k p t' (hr ▸ a) b u m q
-/-- A store into a stack buffer: `l` bytes at offset `k`. The accounts do not change, nor does the rest of the stack. -/
+theorem read_add (m : Ptr → UInt8) (p : Ptr) (a b : Nat) : memReadBytes m p (a + b) = memReadBytes m p a ++ memReadBytes m (p + UInt64.ofNat a) b := by
+  apply List.ext_getElem?
+  intro k
+  rw [List.getElem?_append, memReadBytes_len]
+  split
+  · rw [memReadBytes_at _ _ (by omega), memReadBytes_at _ _ ‹_›]
+  · by_cases h : k < a + b
+    · rw [memReadBytes_at _ _ h, memReadBytes_at _ _ (by omega), u64_add_assoc, ← UInt64.ofNat_add, show a + (k - a) = k by omega]
+    · rw [List.getElem?_eq_none (by rw [memReadBytes_len]; omega), List.getElem?_eq_none (by rw [memReadBytes_len]; omega)]
+theorem cell_split {p : Ptr} {k : Nat} {a b : List UInt8} (x : Cell t p k (a ++ b)) : Cell t p k a ∧ Cell t p (k + a.length) b := by
+  unfold Cell at *
+  rw [List.length_append, read_add] at x
+  have := List.append_inj x (memReadBytes_len ..)
+  rw [UInt64.ofNat_add, ← u64_add_assoc]; exact this
+/-- The clock as the runtime writes it. -/
+def clockBytes (c : Chain) : List UInt8 :=
+  u64ToLeBytes c.slot ++ (u64ToLeBytes c.epochStartTimestamp ++ (u64ToLeBytes c.epoch ++ (u64ToLeBytes c.leaderScheduleEpoch ++ u64ToLeBytes c.unixTimestamp)))
+/-- A store into a stack buffer: at most the `w` bytes at offset `k` change, and `bytes` are the first of them. The accounts do not change, nor does the rest of the stack. -/
 def Puts (S : Prefix n c ms sg ix pid) (H : VerifyCpiHandler) (hl : n ≤ ms.length) (m : SolanaM α) (t : SvmState) (v : α) (ws : List (Wr n)) (room : Nat)
-    (p : Ptr) (k : Nat) (bytes : List UInt8) : Prop :=
-  ∃ t', m t = .ok v t' ∧ At S H hl ws room t' ∧ Cell t' p k bytes ∧ Moved (p.toNat + k) bytes.length t t' ∧ t'.stackSp = t.stackSp
-theorem bind_puts {p : Ptr} {k : Nat} {bytes : List UInt8} (r : Puts S H hl m t v ws room p k bytes)
-    (c : ∀ t', At S H hl ws room t' → Cell t' p k bytes → Moved (p.toNat + k) bytes.length t t' → Sim S H hl (f v t') T) : Sim S H hl ((m >>= f) t) T := by
+    (p : Ptr) (k w : Nat) (bytes : List UInt8) : Prop :=
+  ∃ t', m t = .ok v t' ∧ At S H hl ws room t' ∧ Cell t' p k bytes ∧ Moved (p.toNat + k) w t t' ∧ t'.stackSp = t.stackSp
+theorem bind_puts {p : Ptr} {k w : Nat} {bytes : List UInt8} (r : Puts S H hl m t v ws room p k w bytes)
+    (c : ∀ t', At S H hl ws room t' → Cell t' p k bytes → Moved (p.toNat + k) w t t' → Sim S H hl (f v t') T) : Sim S H hl ((m >>= f) t) T := by
   obtain ⟨t', r, a, b, d, _⟩ := r
   show Sim S H hl (match m t with | .ok a s => f a s | .err e s => .err e s) T
   rw [r]; exact c t' a b d
 /-- The same into the newest buffer, whose words are also kept as a list for a call that the reader does not enter. -/
 theorem bind_push {f : Unit → SolanaM Unit} {p q o : Ptr} {size : Nat} {cells : List (Nat × UInt64)}
-    (b : Stk t p size cells) (w : UInt64) {k : Nat} (hp : q = p + o) (hk : o.toNat = k) (r : Puts S H hl (rawStoreU64 q w) t () ws room p k (u64ToLeBytes w)) (fit : k + 8 ≤ size)
+    (b : Stk t p size cells) (w : UInt64) {k : Nat} (hp : q = p + o) (hk : o.toNat = k) (r : Puts S H hl (rawStoreU64 q w) t () ws room p k 8 (u64ToLeBytes w)) (fit : k + 8 ≤ size)
     (free : cells.all (fun w => Nat.ble (w.1 + 8) k || Nat.ble (k + 8) w.1 && Nat.ble (w.1 + 8) size) = true)
     (c : ∀ t', At S H hl ws room t' → Cell t' p k (u64ToLeBytes w) → Moved (p.toNat + k) 8 t t' → Stk t' p size ((k, w) :: cells) → Sim S H hl (f () t') T) :
     Sim S H hl ((rawStoreU64 q w >>= f) t) T := by
@@ -828,13 +845,13 @@ theorem bind_push {f : Unit → SolanaM Unit} {p q o : Ptr} {size : Nat} {cells 
   have e : rawStoreU64 q w t = .ok () (t.writeU64 q w) := rfl
   show Sim S H hl (match rawStoreU64 q w t with | .ok a s => f a s | .err e s => .err e s) T
   rw [e]; rw [e] at r; injection r with _ r; subst r; exact c _ a x m b'
-theorem puts (h : At S H hl ws room t) {p q o : Ptr} {size k : Nat} (b : Buf t p size) (hp : q = p + o) (hk : o.toNat = k) {bytes : List UInt8}
-    (fit : k + bytes.length ≤ size) {t' : SvmState} (run : m t = .ok v t') (env : Kept t t') (slot : t'.slot = t.slot) (sp : t'.stackSp = t.stackSp)
-    (frame : ∀ a, ¬ inSpanNat q bytes.length a → t'.mem a = t.mem a) (written : memReadBytes t'.mem q bytes.length = bytes) :
-    Puts S H hl m t v ws room p k bytes := by
+theorem puts (h : At S H hl ws room t) {p q o : Ptr} {size k w : Nat} (b : Buf t p size) (hp : q = p + o) (hk : o.toNat = k) {bytes : List UInt8}
+    (fit : k + w ≤ size) {t' : SvmState} (run : m t = .ok v t') (env : Kept t t') (slot : t'.slot = t.slot) (sp : t'.stackSp = t.stackSp)
+    (frame : ∀ a, ¬ inSpanNat q w a → t'.mem a = t.mem a) (written : memReadBytes t'.mem q bytes.length = bytes) :
+    Puts S H hl m t v ws room p k w bytes := by
   have e := at_off hp hk
   subst e
-  obtain ⟨w, _⟩ := b.nat (o := k) (by omega)
+  obtain ⟨e, _⟩ := b.nat (o := k) (by omega)
   have := b.2.1
   refine ⟨t', run, h.stack (fun a na => frame a fun x => na (.inl ?_)) env slot (by rw [sp]; exact h.sp), written, ⟨by rw [sp]; exact Nat.le_refl _, fun x _ _ nx => frame x fun y => nx ?_⟩, sp⟩
   · have := x.2; omega
@@ -847,18 +864,33 @@ theorem fits {t : SvmState} {p q o : Ptr} {size k w : Nat} (b : Buf t p size) (h
 section Puts
 variable (h : At S H hl ws room t) {p q o : Ptr} {size k : Nat} (b : Buf t p size) (hp : q = p + o) (hk : o.toNat = k)
 include h b hp hk
-theorem puts_8 (v : UInt8) (fit : k + 1 ≤ size) : Puts S H hl (rawStoreU8 q v) t () ws room p k [v] := by
+theorem puts_8 (v : UInt8) (fit : k + 1 ≤ size) : Puts S H hl (rawStoreU8 q v) t () ws room p k 1 [v] := by
   refine puts h b hp hk fit rfl ⟨_, _, _, rfl⟩ rfl rfl (fun a na => ?_) (by simp [memReadBytes, SvmState.writeU8])
   have : a ≠ q := fun e => na (e ▸ ⟨Nat.le_refl _, Nat.lt_succ_self _⟩)
   simp [SvmState.writeU8, this]
-theorem puts_32 (v : UInt32) (fit : k + 4 ≤ size) : Puts S H hl (rawStoreU32 q v) t () ws room p k (u32ToLeBytes v) :=
+theorem puts_32 (v : UInt32) (fit : k + 4 ≤ size) : Puts S H hl (rawStoreU32 q v) t () ws room p k 4 (u32ToLeBytes v) :=
   puts h b hp hk fit rfl ⟨_, _, _, rfl⟩ rfl rfl
     (fun a na => SymExec.mem_writeU32_of_not_wspan t v fun x => na ((SymExec.WSpan.iff_inSpanNat (fits b hp hk fit)).mp x))
     ((memReadBytes_4_eq_u32ToLeBytes ..).trans (congrArg u32ToLeBytes (readU32_writeU32_same ..)))
-theorem puts_64 (v : UInt64) (fit : k + 8 ≤ size) : Puts S H hl (rawStoreU64 q v) t () ws room p k (u64ToLeBytes v) :=
+theorem puts_64 (v : UInt64) (fit : k + 8 ≤ size) : Puts S H hl (rawStoreU64 q v) t () ws room p k 8 (u64ToLeBytes v) :=
   puts h b hp hk fit rfl ⟨_, _, _, rfl⟩ rfl rfl (fun a na => mem_writeU64_outside_span t _ a v (fits b hp hk fit) na)
     ((memReadBytes_8_eq_u64ToLeBytes ..).trans (congrArg u64ToLeBytes (readU64_writeU64_same' ..)))
-theorem puts_key {r : Ptr} {v : Pubkey} (hv : readPubkey t r = v) (hr : High r) (fit : k + 32 ≤ size) : Puts S H hl (pubkeyCopy q r) t () ws room p k (pubkeyToBytes v) := by
+theorem puts_clock (fit : k + 40 ≤ size) (m8 : k % 8 = 0) : Puts S H hl (sysGetClock q) t 0 ws room p k 40 (clockBytes c) := by
+  have n := (b.nat (o := k) (by omega)).1
+  rw [← at_off hp hk] at n
+  have := b.2.1
+  have := b.2.2.1
+  have nz : q ≠ 0 := fun z => b.2.2.2 (UInt64.toNat_inj.mp (by rw [z] at n; change 0 = _ at n; change _ = 0; omega))
+  obtain ⟨t', run, env, slot, sp, frame, v0, v1, v2, v3, v4⟩ := clock_run (t := t) nz (by omega) (by omega)
+  obtain ⟨_, _, _, e⟩ := h.env
+  have word {a : Ptr} {v : UInt64} (r : t'.readU64 a = v) : memReadBytes t'.mem a 8 = u64ToLeBytes v := (memReadBytes_8_eq_u64ToLeBytes ..).trans (congrArg u64ToLeBytes r)
+  refine puts h b hp hk fit run env slot sp frame ?_
+  change memReadBytes t'.mem q (8 + (8 + (8 + (8 + 8)))) = _
+  rw [read_add, read_add, read_add, read_add]
+  simp only [u64_add_assoc]
+  exact congr (congrArg _ (word (v0.trans h.slot))) (congr (congrArg _ (word (v1.trans (by rw [e]; rfl)))) (congr (congrArg _ (word (v2.trans (by rw [e]; rfl))))
+    (congr (congrArg _ (word (v3.trans (by rw [e]; rfl)))) (word (v4.trans (by rw [e]; rfl))))))
+theorem puts_key {r : Ptr} {v : Pubkey} (hv : readPubkey t r = v) (hr : High r) (fit : k + 32 ≤ size) : Puts S H hl (pubkeyCopy q r) t () ws room p k 32 (pubkeyToBytes v) := by
   have w := fits b hp hk fit
   subst hv
   have top := b.2.1
@@ -1062,6 +1094,9 @@ theorem split_bind {D : Prop} [Decidable D] {a b : SolanaM α} (hb : D = C) (k :
   subst hb; split
   · exact k ‹_›
   · exact k' ‹_›
+/-- A value known to be `k` is no other constant. -/
+theorem other_const {γ : Type} [DecidableEq γ] {a k k' : γ} (h : a = k) (d : decide (k = k') = false) : (a = k') = False :=
+  eq_false fun e => of_decide_eq_false d (h.symm.trans e)
 theorem ite_pick {γ : Type} {D : Prop} [Decidable D] {a b : SolanaM γ} (hb : D = True) : (if D then a else b) = a := by simp [hb]
 theorem ite_skip {γ : Type} {D : Prop} [Decidable D] {a b : SolanaM γ} (hb : D = False) : (if D then a else b) = b := by simp [hb]
 theorem val_if {D : Prop} [Decidable D] {a b : SolanaM α} {u w : α} (hb : D = C) (ha : C → a t = .ok u t)

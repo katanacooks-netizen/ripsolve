@@ -319,6 +319,30 @@ def acct (i : Nat) : M (Expr × Expr × Expr) := do
   let d ← mkAppM ``ChainAcct.data #[a]
   return (i, d, ← mkAppM ``ByteArray.size #[d])
 
+/-- The parts of a compound condition. -/
+partial def parts? (C : Expr) : List Expr := match C.getAppFnArgs with
+  | (``And, #[a, b]) | (``Or, #[a, b]) => parts? a ++ parts? b
+  | (``Not, #[a]) => parts? a
+  | _ => [C]
+/-- What the passed checks say about one part of a condition: `(True or False, proof of the equation)`. -/
+partial def settled (now : Now) (P : Expr) : M (Option (Expr × Expr)) := do
+  if let some f ← factFor now P then return some (mkConst ``True, ← mkAppM ``eq_true #[f])
+  if let some f ← factFor now (mkApp (mkConst ``Not) P) then return some (mkConst ``False, ← mkAppM ``eq_false #[f])
+  let (``Eq, #[_, a, k]) := P.getAppFnArgs | return none
+  if k.hasFVar || !a.hasFVar then return none
+  let rec look : List (Expr × Expr) → M (Option Expr)
+    | [] => return none
+    | (F, h) :: r => do
+      match F.getAppFnArgs with
+      | (``And, #[p, q]) => look ((p, ← mkAppM ``And.left #[h]) :: (q, ← mkAppM ``And.right #[h]) :: r)
+      | (``Eq, #[_, a', k']) => 
+        if a' != a || k'.hasFVar then return ← look r
+        if (← withTransparency .all (whnf (← mkDecide (← mkEq k' k)))).isConstOf ``Bool.false then return h else look r
+      | _ => look r
+  let some h ← look now.facts | return none
+  return some (mkConst ``False, ← mkAppOptM ``other_const #[none, none, none, none, k, h, rflFalse])
+where rflFalse := mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Bool) (mkConst ``Bool.false)
+
 /-- `C` and a proof of `(b = true) = C`, in the plain form used in the tree. -/
 def condition (now : Now) (p : Expr) : M (Expr × Expr) := do
   let e ← read
@@ -335,9 +359,20 @@ def condition (now : Now) (p : Expr) : M (Expr × Expr) := do
     | some ``Bool.false => return ← final (mkConst ``False) (← mkAppM ``eq_false #[mkApp3 (mkConst ``of_decide_eq_false) C d.appArg! (mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Bool) (mkConst ``Bool.false))])
     | _ => pure ()
   if let some f ← factFor now C then return ← final (mkConst ``True) (← mkAppM ``eq_true #[f])
-  if let some f ← factFor now (mkNot C) then return ← final (mkConst ``False) (← mkAppM ``eq_false #[f])
+  let mut C := C
+  let mut h := h
+  let mut any := false
+  for P in parts? C do
+    let some (v, eq) ← settled now P | continue
+    let f := C.replace fun s => if s == P then some (.bvar 0) else none
+    if !f.hasLooseBVars then continue
+    any := true
+    h ← mkEqTrans h (← mkExpectedTypeHint (← mkCongrArg (.lam `a (mkSort 0) f .default) eq) (← mkEq C (f.instantiate1 v)))
+    C := f.instantiate1 v
+  if any then
+    let (r, _) ← Meta.simp C e.simp e.procs
+    return (r.expr, ← mkEqTrans h (← r.getProof))
   return (C, h)
-where mkNot (C : Expr) : Expr := if C.isAppOfArity ``Not 1 then C.appArg! else mkApp (mkConst ``Not) C
 
 /-- A key operand: its value and the proof that memory holds it. -/
 partial def key (now : Now) (p : Expr) : M (Expr × Expr) := do
@@ -673,6 +708,9 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
         let R ← mkAppOptM ``ite #[none, C, ic, T, T']
         hint R (e.lem ``split_if #[now.t, T, T', C, ic, D, i, a, b, hb, k, k'])
   | (``Bind.bind, #[_, _, α, _, q, f]) =>
+    if let .letE _ _ J body _ := q.consumeMData then
+      let (T, p) ← run now (← mkBind (body.instantiate1 J) f)
+      return ← hint T p
     match q.getAppFnArgs with
     | (``Bind.bind, #[_, _, β, _, q', g]) =>
       let inner ← withLocalDeclD `a β fun a => do mkLambdaFVars #[a] (← mkBind (g.beta #[a]) f)
@@ -722,6 +760,7 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
         | (``rawStoreU32, #[q', v]) => some (q', v, 4, ``puts_32, ``cell_32)
         | (``rawStoreU64, #[q', v]) => some (q', v, 8, ``puts_64, ``cell_64)
         | (``pubkeyCopy, #[q', v]) => some (q', v, 32, ``puts_key, ``cell_key)
+        | (``sysGetClock, #[q']) => some (q', q', 40, ``puts_clock, ``cell_64)
         | _ => none
       if let some (q', v, w, l, cl) := st? then
         if let some (.stack x, o, hp) ← (try some <$> ptr q' catch _ => pure none) then
@@ -731,6 +770,9 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
           let (v, r) ← if l == ``puts_key then do
               let (val, hv) ← key now v
               pure (val, ← mkAppM l #[now.h, b.pf, hp, rflNat k, hv, (← source now v).1, le (k + w) b.size])
+            else if l == ``puts_clock then do
+              unless k % 8 == 0 do refuse "clock at an address that is not a multiple of 8" q
+              pure (e.base[0]!, ← mkAppM l #[now.h, b.pf, hp, rflNat k, le (k + w) b.size, rflNat 0])
             else pure (v, ← mkAppM l #[now.h, b.pf, hp, rflNat k, v, le (k + w) b.size])
           let bytes := (← instantiateMVars (← inferType r)).appArg!
           -- the newest buffer is also kept as a list of words, for a call that the reader does not enter
@@ -742,9 +784,22 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
             withLocalDeclD `c (← mkAppM ``Cell #[t', b.p, mkRawNatLit k, bytes]) fun c => do
             let start ← mkAppM ``HAdd.hAdd #[← mkAppM ``UInt64.toNat #[b.p], mkRawNatLit k]
             withLocalDeclD `m (← mkAppM ``Moved #[start, mkRawNatLit w, now.t, t']) fun mv => do
-            let bufs := (← moved now.bufs mv (some (b, k, w))).map fun b' => if b'.p == b.p then { b' with cells := { off := k, len := w, val := v, lem := cl, pf := c } :: b'.cells } else b'
+            let fields := [``Chain.slot, ``Chain.epochStartTimestamp, ``Chain.epoch, ``Chain.leaderScheduleEpoch, ``Chain.unixTimestamp]
+            let mut new : List Known := [{ off := k, len := w, val := v, lem := cl, pf := c }]
+            if l == ``puts_clock then
+              new := []
+              let mut rest := c
+              for i in [0:5] do
+                let two ← if i < 4 then some <$> mkAppM ``cell_split #[rest] else pure none
+                let pf ← match two with | some x => mkAppM ``And.left #[x] | none => pure rest
+                let val := mkApp (mkConst fields[i]!) v
+                let pf ← mkExpectedTypeHint pf (← mkAppM ``Cell #[t', b.p, mkRawNatLit (k + 8 * i), ← mkAppM ``u64ToLeBytes #[val]])
+                new := { off := k + 8 * i, len := 8, val, lem := cl, pf } :: new
+                if let some x := two then rest ← mkAppM ``And.right #[x]
+            let bufs := (← moved now.bufs mv (some (b, k, w))).map fun b' => if b'.p == b.p then { b' with cells := new ++ b'.cells } else b'
             let now' := { now with t := t', h := h', bufs, stk := none }
-            let next := f.beta #[mkConst ``Unit.unit]
+            let res := if l == ``puts_clock then u64 0 else mkConst ``Unit.unit
+            let next := f.beta #[res]
             if let some (size, cells, sp) := list then
               let cells' ← mkAppM ``List.cons #[← mkAppM ``Prod.mk #[mkRawNatLit k, v], cells]
               withLocalDeclD `b (← mkAppM ``Stk #[t', b.p, mkRawNatLit size, cells']) fun sp' => do
@@ -752,7 +807,7 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
                 hint T (← mkAppOptM ``bind_push ((e.base ++ #[now.ws, mkRawNatLit now.room, now.t, T, f, b.p, q', o, mkRawNatLit size, cells, sp, v, mkRawNatLit k, hp, rflNat k, r, le (k + w) b.size, rflTrue, ← mkLambdaFVars #[t', h', c, mv, sp'] p]).map some))
             else
               let (T, p) ← run now' next
-              hint T (← mkAppOptM ``bind_puts ((e.base ++ #[now.ws, mkRawNatLit now.room, now.t, mkConst ``Unit, q, f, T, mkConst ``Unit.unit, b.p, mkRawNatLit k, bytes, r, ← mkLambdaFVars #[t', h', c, mv] p]).map some))
+              hint T (← mkAppOptM ``bind_puts ((e.base ++ #[now.ws, mkRawNatLit now.room, now.t, ← inferType res, q, f, T, res, b.p, mkRawNatLit k, mkRawNatLit w, bytes, r, ← mkLambdaFVars #[t', h', c, mv] p]).map some))
       if let some (j, a) := e.again then if let (``AccountView.requireNonDup, #[s, er]) := q.getAppFnArgs then
         let (b, o, _) ← ptr s
         if b == .slot j && (← lit? o) == some 0 then
@@ -953,7 +1008,7 @@ where
 /-! ### The command -/
 
 def simpNames : List Name := [``decide_eq_true_eq, ``false_and, ``and_false, ``true_and, ``and_true, ``beq_iff_eq, ``bne_iff_ne, ``Bool.and_eq_true, ``Bool.or_eq_true, ``Bool.not_eq_true',
-  ``Bool.not_eq_true, ``Bool.not_eq_false', ``decide_eq_false_iff_not, ``beq_eq_false_iff_ne, ``ge_iff_le, ``gt_iff_lt, ``ne_eq, ``Bool.decide_eq_true, ``eq_self, ``Bool.true_eq_false, ``true_and, ``and_true, ``Bool.false_eq_true]
+  ``Bool.not_eq_true, ``Bool.not_eq_false', ``decide_eq_false_iff_not, ``beq_eq_false_iff_ne, ``ge_iff_le, ``gt_iff_lt, ``ne_eq, ``Bool.decide_eq_true, ``eq_self, ``Bool.true_eq_false, ``true_and, ``and_true, ``Bool.false_eq_true, ``or_true, ``true_or, ``or_false, ``false_or, ``not_true_eq_false, ``not_false_eq_true]
 
 def opEq (ix : Expr) (k : Nat) : MetaM (Expr × Expr) := do
   let v := mkApp3 (mkConst ``OfNat.ofNat [0]) (mkConst ``UInt8) (mkRawNatLit k) (.app (mkConst ``UInt8.instOfNat) (mkRawNatLit k))

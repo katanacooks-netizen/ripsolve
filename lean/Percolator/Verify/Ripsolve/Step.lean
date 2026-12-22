@@ -109,7 +109,7 @@ def field (v w : Expr) : MetaM (Option (Expr × Expr × Expr)) := do
 
 /-- What the leaves need to know about the transaction. -/
 def setup (c ms sg ix pid hl op after : Expr) (n : Nat) (b : Expr) : MetaM Ctx := do
-  let thms ← (simpNames ++ [``or_true, ``true_or, ``or_false, ``false_or, ``u32_eq, ``ite_prop, ``dat_size]).foldlM (fun (s : SimpTheorems) n => s.addConst n) {}
+  let thms ← (simpNames ++ [``u32_eq, ``ite_prop, ``dat_size]).foldlM (fun (s : SimpTheorems) n => s.addConst n) {}
   let ctx ← Simp.mkContext (simpTheorems := #[thms]) (congrTheorems := ← getSimpCongrTheorems)
   let keys ← (Array.range n).mapM fun i => do
     let lt ← mkAppM ``Nat.lt_of_lt_of_le #[mkApp3 (Lean.mkConst ``Nat.le_of_ble_eq_true) (mkRawNatLit (i + 1)) (mkRawNatLit n) rflTrue, hl]
