@@ -43,6 +43,7 @@ theorem HandlerSpec.of_call {n : Nat} [NeZero n] {len : UInt64} {α β : Type} {
         (calleeViewIx s.mem (call.inv s)) pid (prefixIndex n hl)
       Enabled x s.slot ∧ (x.acct 0).data = infoData s.mem accts[0] ∧
       (memReadU64 s.mem accts[0].lamportsPtr ≠ 0 → CpiHeader.Live t (views[0]'(geom.lenEq ▸ h0)) pid accts[0].dataLen.toNat) ∧
+      (cpiCallerPrivileges (call.inv s).callerSlotPrivileges s.mem accts[0]).2 = true ∧
       Rel x s.slot (Market.readBytes (infoData s.mem accts[0])) (Market.readBytes (infoData t.mem accts[0])) := by
   have signed := signedCall_of_run step
   have ok := signed.success
@@ -54,7 +55,11 @@ theorem HandlerSpec.of_call {n : Nat} [NeZero n] {len : UInt64} {α β : Type} {
   obtain ⟨hl, h0, en, wr, own, data, live, rel⟩ := spec.of_cpi safe bound t0 runs rejects marshal run res geom pos tag
   have slot := ownedSlot signed res geom h0 (passed _ (List.getElem_mem h0)) wr ((memEq32_iff_memReadPubkey ..).mpr (own.trans key.symm))
   refine ⟨hl, h0, en, data, fun lam => CpiHeader.writeback signed prop res (keys_nodup res geom) geom h0 (passed _ (List.getElem_mem h0)) wr
-    (.inl ((memEq32_iff_memReadPubkey ..).mpr (own.trans key.symm))) (live lam), ?_⟩
+    (.inl ((memEq32_iff_memReadPubkey ..).mpr (own.trans key.symm))) (live lam), ?_, ?_⟩
+  · unfold cpiMetaAllowsWrite at wr
+    split at wr
+    · cases wr
+    · rename_i no; simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false] at no; exact no.1.1
   have same : infoData t.mem accts[0] = infoData (commitCpiCalleeWritable s.mem (call.inv s) cs') accts[0] := by
     refine byteArray_ext_of_read_eq (by rw [memBytes_size, memBytes_size]) fun i hi => ?_
     rw [memBytes_size] at hi
@@ -68,7 +73,7 @@ theorem HandlerSpec.of_call {n : Nat} [NeZero n] {len : UInt64} {α β : Type} {
 /-- **Both old rows, entered through CPI.** -/
 theorem oracleFundingAndSnapCpi : OracleFundingAndSnapCpi := by
   intro reg depth fb stack linked pid call s t accts views inv ix step handler hReg hProg res geom passed pos tag
-  obtain ⟨hl, h0, ⟨_, _, _, _, ⟨r1, r2, r3, r4, r5, r6, r7⟩, _⟩, data, _, k, e⟩ :=
+  obtain ⟨hl, h0, ⟨_, _, _, _, ⟨r1, r2, r3, r4, r5, r6, r7⟩, _⟩, data, _, _, k, e⟩ :=
     updateOracle_spec.of_call Percolator.Verify.AbstractSimpleSpecs.updateOracle_safe Percolator.Verify.AbstractSimpleSpecs.updateOracle_bounded rfl
       updateOracle_runs updateOracle_rejects step handler hReg hProg res geom passed pos tag
   rw [data] at r1 r4 r5 r6 r7

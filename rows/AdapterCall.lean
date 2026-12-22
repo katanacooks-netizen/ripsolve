@@ -20,6 +20,20 @@ structure CallSetup (s : SvmState) (mkt auth prog : AccountView) (pid : Pubkey) 
 /-- The data of an account at `a`, as the state has it. -/
 abbrev viewData (s : SvmState) (a : AccountView) (n : Nat) : ByteArray := memBytes s.mem a.dataPtr n
 
+/-- The caller privilege the runtime reads from an info is the one its account view has. -/
+theorem caller_writable {s v : SvmState} {mkt : AccountView} {p : Ptr} (priv : v.callerSlotPrivileges = s.callerSlotPrivileges)
+    (kept : v.mem (mkt + ABI.accIsWritableOffset) = s.mem (mkt + ABI.accIsWritableOffset))
+    (h : (cpiCallerPrivileges v.callerSlotPrivileges v.mem (expectedCpiInfo s p mkt)).2 = true) :
+    SplTokenSpecs.accCallerWritable s mkt = true := by
+  have ptr : mkt + ABI.accLamportsOffset - 70 = mkt + ABI.accIsWritableOffset := by
+    show mkt + 72 - 70 = mkt + 2
+    bv_decide
+  unfold cpiCallerPrivileges at h
+  unfold SplTokenSpecs.accCallerWritable
+  simp only [expectedCpiInfo, priv, ptr, kept] at h
+  repeat' split at h
+  all_goals simp_all
+
 theorem adapter_call {s u : SvmState} {mkt auth prog : AccountView} {pid : Pubkey} {newP fundE6 : UInt64} {fundSign : UInt8} {seedsFn : Ptr → SolanaM Ptr}
     {reg : ProgramRegistry} {depth : Nat} {fb : VerifyCpiFullHandler} {stack : List Pubkey} {linked : List (List UInt8)}
     (setup : CallSetup s mkt auth prog pid)
@@ -46,7 +60,7 @@ theorem adapter_call {s u : SvmState} {mkt auth prog : AccountView} {pid : Pubke
       SolanaM.require (rc == 0) rc) s = .ok () u) :
     let len := (s.readU64 (mkt + ABI.accDataLenOffset)).toNat
     (∃ ix, OracleRules s.slot ix (Market.readBytes (viewData s mkt len)) (Market.readBytes (viewData u mkt len))) ∧
-    CpiHeader.Live u mkt pid len := by
+    CpiHeader.Live u mkt pid len ∧ SplTokenSpecs.accCallerWritable s mkt = true := by
   intro len
   obtain ⟨⟨lo, hi⟩, ⟨mM, mA, mP⟩, fM, fA, apart, keys, program, funded⟩ := setup
   let buf := s.stackSp - 280
@@ -147,12 +161,12 @@ theorem adapter_call {s u : SvmState} {mkt auth prog : AccountView} {pid : Pubke
   have pos : 0 < (calleeViewIx v.mem (L.call.inv v)).size := by rw [size]; decide
   have hand := f8.handler.trans handler
   have passed : ∀ a ∈ expectedCpiInfosList s (buf + 72) views, a ∈ (L.call.inv v).infos := fun a ha => wire.infos ▸ ha
-  obtain ⟨_, _, _, _, live, _⟩ := updateOracle_spec.of_call Percolator.Verify.AbstractSimpleSpecs.updateOracle_safe
+  obtain ⟨_, _, _, _, live, wr, _⟩ := updateOracle_spec.of_call Percolator.Verify.AbstractSimpleSpecs.updateOracle_safe
     Percolator.Verify.AbstractSimpleSpecs.updateOracle_bounded rfl updateOracle_runs updateOracle_rejects step hand hReg isCore ord.1 geom passed pos op
   obtain ⟨_, _, _, list, rules⟩ := oracleFundingAndSnapCpi reg depth fb stack linked pid L.call v u _ _ step hand hReg isCore ord.1 geom passed pos op
   cases list
   have low : STACK_MEM_HI.toNat ≤ mkt.toNat := mM.1
-  refine ⟨⟨memBytes v.mem (L.call.inv v).dataPtr (L.call.inv v).dataLen.toNat, ?_⟩, live fun z => funded ?_⟩
+  refine ⟨⟨memBytes v.mem (L.call.inv v).dataPtr (L.call.inv v).dataLen.toNat, ?_⟩, live fun z => funded ?_, caller_writable f8.privileges (f8.agreeAccMem hi _ ?_) wr⟩
   · rw [f8.slot] at rules
     exact (same len mkt (by omega) (by omega)) ▸ rules
   · have a40 := u64_add_toNat_noWrap (a := mkt) (b := ABI.accLamportsOffset) (by have : ABI.accLamportsOffset.toNat = 72 := rfl
@@ -161,5 +175,7 @@ theorem adapter_call {s u : SvmState} {mkt auth prog : AccountView} {pid : Pubke
     all_goals have : ABI.accLamportsOffset.toNat = 72 := rfl
     · omega
     · obtain ⟨h1, _⟩ := hx; omega
+  · have : ABI.accIsWritableOffset.toNat = 2 := rfl
+    rw [u64_add_toNat_noWrap (by omega)]; omega
 end Percolator.Core.Audit
 #print axioms Percolator.Core.Audit.adapter_call
