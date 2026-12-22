@@ -1,4 +1,4 @@
-import Flat
+import Percolator.Verify.Ripsolve
 import Percolator.Core.Impl.AdminOpsDsl
 namespace Percolator.Core.Audit
 open LeanSVM LeanSVM.Verify LeanSVM.Verify.Query Percolator Percolator.Core.Impl Ripsolve
@@ -12,4 +12,3 @@ theorem claimCompute_iff (lb posPnl num den pool totPnl dRes dCap cap slot : UIn
     pool'.toNat = pool.toNat - pay ∧ dRes'.toNat = dRes.toNat - pay ∧ cap'.toNat = cap.toNat + pay ∧ dCap'.toNat = dCap.toNat + pay ∧
     totPnl'.toNat = totPnl.toNat - posPnl.toNat := by ripsolve
 end Percolator.Core.Audit
-#print axioms Percolator.Core.Audit.claimCompute_iff

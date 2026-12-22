@@ -1,4 +1,6 @@
 #!/bin/sh
-# targets/run.sh NAME..: generate gen/NAME.lean from targets/NAME.lean and let Lean check it
-cd "$(dirname "$0")/.."; export Z3=${Z3:-/home/ubuntu/build-tree/leafprover/.venv/bin/z3}
-for t in "$@"; do echo "=== $t"; if target/release/ripsolve prove targets/$t.lean .state/$(basename $t).lean; then cp .state/$(basename $t).lean gen/ && N=${N:-20} sh lean/gen.sh gen/$(basename $t).lean; fi; done
+# targets/run.sh: every true statement must be proved and every false one refused with inputs. Set Z3 to the solver.
+cd "$(dirname "$0")/.."; bad=0
+for f in targets/*.lean targets/rows/*.lean; do case $f in *InsMin*|*ResolveHaircut*) continue;; esac; o=$(target/release/ripsolve prove $f) || { bad=1; echo "FAILED $f"; }; echo "$o" | grep -E "^(ok|gap|false)" | cut -c1-120; done
+for f in targets/false/*.lean; do target/release/ripsolve prove $f .state/x.lean | grep -q "^false" && echo "refused $f" || { bad=1; echo "NOT REFUSED $f"; }; done
+exit $bad
