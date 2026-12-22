@@ -39,4 +39,20 @@ elab "flat" : tactic => do
     i := i + 1
     let (_, g') ← g.withContext <| g.generalize #[{ expr := t, xName? := some (.mkSimple s!"x{i}"), hName? := some (.mkSimple s!"e{i}") }]
     replaceMainGoal [g']
+/-- Keep only the named facts, and whatever they and the goal mention. -/
+elab "keep" hs:(ppSpace colGt ident)* : tactic => withMainContext do
+  let g ← getMainGoal
+  let fs ← hs.mapM fun h => getFVarId h
+  let mut need : FVarIdSet := {}
+  let mut todo := fs.toList ++ (collectFVars {} (← instantiateMVars (← g.getType))).fvarIds.toList
+  repeat
+    let f :: r := todo | break
+    todo := r
+    if need.contains f then continue
+    need := need.insert f
+    let d ← f.getDecl
+    todo := (collectFVars {} (← instantiateMVars d.type)).fvarIds.toList ++ todo
+    if let some v := d.value? then todo := (collectFVars {} (← instantiateMVars v)).fvarIds.toList ++ todo
+  let drop := (← getLCtx).foldl (init := #[]) fun a d => if d.isImplementationDetail || need.contains d.fvarId then a else a.push d.fvarId
+  replaceMainGoal [← g.tryClearMany drop]
 end Ripsolve
