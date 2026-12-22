@@ -27,7 +27,7 @@ theorem mul_le (A B : Nat) {a b x : Nat} (h : a * b = x) : a ≤ A ∧ b ≤ B �
 theorem div_zero_of {a b x : Nat} (h : a / b = x) : b = 0 → x = 0 := by rintro rfl; rw [← h, Nat.div_zero]
 theorem div_le {a b x : Nat} (h : a / b = x) : x ≤ a := h ▸ Nat.div_le_self a b
 /-- Ends a step whose facts are linear arithmetic, choices and equalities. -/
-macro "closer" : tactic => `(tactic| first | grind | omega)
+macro "closer" : tactic => `(tactic| first | grind | grind (splitImp := true) (splits := 24) | omega)
 
 /-- A closed 64-bit constant is its number. -/
 simproc_decl closed64 (UInt64.toNat _) := fun e => do

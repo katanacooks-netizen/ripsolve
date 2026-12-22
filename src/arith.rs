@@ -307,6 +307,10 @@ fn solve(j: &V, z3: &str, who: &str) -> Res<(String, String)> {
 
 pub fn prove(root: &str, target: &str, out: &str) -> Res<String> {
     let src = std::fs::read_to_string(target).map_err(|e| e.to_string())?;
+    // Lean's work limit is per theorem; a script has many small steps
+    let at = src.match_indices('\n').map(|(i, _)| i + 1).take_while(|i| src[*i..].starts_with("import ")).last().unwrap_or(0);
+    let at = at + src[at..].find('\n').ok_or("empty target")? + 1;
+    let src = format!("{}set_option maxHeartbeats 4000000\n{}", &src[..at], &src[at..]);
     let mark = "by ripsolve";
     let probe = format!("{root}/.state/gen/{}.probe.lean", std::path::Path::new(target).file_stem().unwrap().to_str().unwrap());
     std::fs::write(&probe, src.replace(mark, "by\n  flatten\n  flat_dump\n  sorry")).map_err(|e| e.to_string())?;
