@@ -12,6 +12,9 @@ person, because anyone can make many wallets.
 | `Proofs.lean` | for four of the five instructions, exactly when they succeed and what they write |
 | `tests/` | runs the compiled program in LiteSVM, a local Solana runtime |
 | `build.sh` | compiles the program to `build/voting.so` |
+| [`web/`](web/README.md) | the website |
+
+On devnet: `3CAkGqu2xYCgVk6vCHEoKvWa9iRcexkiEmZVpT2p8BUx`.
 
 ## What is checked
 
