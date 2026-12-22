@@ -132,6 +132,384 @@ theorem meet_lb {γ : Type} (P : (α → SolanaM γ) → Prop) {m : SolanaM α} 
 theorem meet_bb {γ : Type} (P : (α → SolanaM γ) → (β → SolanaM γ) → Prop) {m : SolanaM α} {f : α → SolanaM γ} {n : SolanaM β} {g : β → SolanaM γ}
     (a : P f g) (b : P f g → At (m >>= f) s = At (n >>= g) s) : At (m >>= f) s = At (n >>= g) s := b a
 end Run
+
+/-! Stores: two runs of them leave the same memory, in any order, by whole words or by parts. This holds for every memory. -/
+section Stores
+open LeanSVM
+/-- Byte `i` of a word. -/
+def byt (v : UInt64) (i : UInt64) : UInt8 := (v >>> (8 * i)).toUInt8
+/-- Bytes written at offsets from `p`, the oldest first. -/
+def puts (s : SvmState) (p : UInt64) : List (UInt64 × UInt8) → SvmState
+  | [] => s
+  | w :: l => puts (s.writeU8 (p + w.1) w.2) p l
+/-- The byte at offset `k` after `l`, if it was `d`. -/
+def got (k : UInt64) (d : UInt8) : List (UInt64 × UInt8) → UInt8
+  | [] => d
+  | w :: l => got k (if k.toNat = w.1.toNat then w.2 else d) l
+def agree (d : UInt64 → UInt8) (l l' : List (UInt64 × UInt8)) : List (UInt64 × UInt8) → Prop
+  | [] => True
+  | w :: ks => got w.1 (d w.1) l = got w.1 (d w.1) l' ∧ agree d l l' ks
+theorem puts_mem (s : SvmState) (p k : UInt64) (l) : (puts s p l).mem (p + k) = got k (s.mem (p + k)) l := by
+  induction l generalizing s with
+  | nil => rfl
+  | cons w l ih =>
+    rw [puts, got, ih]
+    congr 1
+    simp only [SvmState.writeU8, beq_iff_eq, UInt64.add_right_inj, UInt64.toNat_inj]
+theorem puts_away (s : SvmState) (p a : UInt64) (l : List (UInt64 × UInt8)) (h : ∀ w ∈ l, a ≠ p + w.1) : (puts s p l).mem a = s.mem a := by
+  induction l generalizing s with
+  | nil => rfl
+  | cons w l ih =>
+    rw [puts, ih _ fun x hx => h x (.tail _ hx)]
+    simp only [SvmState.writeU8, beq_iff_eq, h w (.head _), ite_false]
+theorem puts_rest (s : SvmState) (p : UInt64) (l) : puts s p l = { s with mem := (puts s p l).mem } := by
+  induction l generalizing s with
+  | nil => rfl
+  | cons w l ih => rw [puts, ih]; rfl
+theorem agree_all {d l l'} {ks : List (UInt64 × UInt8)} (h : agree d l l' ks) : ∀ w ∈ ks, got w.1 (d w.1) l = got w.1 (d w.1) l' := by
+  induction ks with
+  | nil => exact fun _ h => nomatch h
+  | cons w ks ih => intro x hx; cases hx with
+    | head => exact h.1
+    | tail _ m => exact ih h.2 x m
+theorem puts_same {s s' : SvmState} {p : UInt64} {l l'} (e : s = s') (h : agree (fun k => s.mem (p + k)) l l' (l ++ l')) : puts s p l = puts s' p l' := by
+  subst e
+  have m : (puts s p l).mem = (puts s p l').mem := by
+    funext a
+    by_cases x : ∃ w ∈ l ++ l', a = p + w.1
+    · obtain ⟨w, hw, rfl⟩ := x
+      rw [puts_mem, puts_mem]; exact agree_all h w hw
+    · have no : ∀ w ∈ l ++ l', a ≠ p + w.1 := fun w hw e => x ⟨w, hw, e⟩
+      rw [puts_away _ _ _ _ fun w hw => no w (List.mem_append_left _ hw), puts_away _ _ _ _ fun w hw => no w (List.mem_append_right _ hw)]
+  rw [puts_rest s p l, puts_rest s p l', m]
+theorem puts_puts (s : SvmState) (p : UInt64) (l l') : puts (puts s p l) p l' = puts s p (l ++ l') := by
+  induction l generalizing s with
+  | nil => rfl
+  | cons w l ih => exact ih _
+theorem put8 (s : SvmState) (p k : UInt64) (v : UInt8) : s.writeU8 (p + k) v = puts s p [(k, v)] := rfl
+theorem bits8 {a b : UInt8} (h : ∀ i, i < 8 → a.toBitVec.getLsbD i = b.toBitVec.getLsbD i) : a = b :=
+  UInt8.toBitVec_inj.mp (BitVec.eq_of_getLsbD_eq fun i hi => h i hi)
+theorem byt_bit (v : UInt64) (k : UInt64) (i : Nat) (hn : k.toNat < 8) (hi : i < 8) :
+    (byt v k).toBitVec.getLsbD i = v.toBitVec.getLsbD (8 * k.toNat + i) := by
+  have : (8 * k).toNat % 64 = 8 * k.toNat := by
+    rw [UInt64.toNat_mul]; change 8 * k.toNat % 2 ^ 64 % 64 = _; omega
+  simp [byt, hi]
+  congr 2
+  omega
+theorem byt32_0 (v : UInt32) : v.toUInt16.toUInt8 = byt v.toUInt64 0 := bits8 fun i hi => by
+  rw [byt_bit _ _ _ (by decide) hi]
+  simp only [UInt16.toBitVec_toUInt8, UInt32.toBitVec_toUInt16, UInt32.toBitVec_toUInt64, BitVec.getLsbD_setWidth]
+  change _ = (decide (0 + i < 64) && v.toBitVec.getLsbD (0 + i)); simp only [Nat.zero_add, hi, show i < 16 by omega, show i < 64 by omega, decide_true, Bool.true_and]
+theorem byt32_1 (v : UInt32) : (v.toUInt16 >>> 8).toUInt8 = byt v.toUInt64 1 := bits8 fun i hi => by
+  rw [byt_bit _ _ _ (by decide) hi]
+  simp only [UInt16.toBitVec_toUInt8, UInt16.toBitVec_shiftRight, UInt32.toBitVec_toUInt16, UInt32.toBitVec_toUInt64, BitVec.getLsbD_setWidth]
+  change (decide (i < 8) && (BitVec.setWidth 16 v.toBitVec >>> 8).getLsbD i) = (decide (8 + i < 64) && v.toBitVec.getLsbD (8 + i))
+  simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_setWidth, hi, show 8 + i < 16 by omega, show 8 + i < 64 by omega, decide_true, Bool.true_and]
+theorem byt32_shift (v : UInt32) (k : UInt64) (h : k.toNat < 2) : byt (v >>> 16).toUInt64 k = byt v.toUInt64 (k + 2) := bits8 fun i hi => by
+  have e : (k + 2).toNat = k.toNat + 2 := by rw [UInt64.toNat_add]; change (k.toNat + 2) % 2 ^ 64 = _; omega
+  rw [byt_bit _ _ _ (by omega) hi, byt_bit _ _ _ (by omega) hi, e]
+  simp only [UInt32.toBitVec_toUInt64, UInt32.toBitVec_shiftRight, BitVec.getLsbD_setWidth]
+  change (_ && (v.toBitVec >>> 16).getLsbD _) = _
+  simp only [BitVec.getLsbD_ushiftRight, show 8 * k.toNat + i < 64 by omega, show 8 * (k.toNat + 2) + i < 64 by omega, decide_true, Bool.true_and]
+  congr 1; omega
+theorem byt_low (v : UInt64) (k : UInt64) (h : k.toNat < 4) : byt v.toUInt32.toUInt64 k = byt v k := bits8 fun i hi => by
+  rw [byt_bit _ _ _ (by omega) hi, byt_bit _ _ _ (by omega) hi]
+  simp only [UInt32.toBitVec_toUInt64, UInt64.toBitVec_toUInt32, BitVec.getLsbD_setWidth, show 8 * k.toNat + i < 32 by omega, show 8 * k.toNat + i < 64 by omega, decide_true, Bool.true_and]
+theorem byt_high (v : UInt64) (k : UInt64) (h : k.toNat < 4) : byt (v >>> 32).toUInt32.toUInt64 k = byt v (k + 4) := bits8 fun i hi => by
+  have e : (k + 4).toNat = k.toNat + 4 := by rw [UInt64.toNat_add]; change (k.toNat + 4) % 2 ^ 64 = _; omega
+  rw [byt_bit _ _ _ (by omega) hi, byt_bit _ _ _ (by omega) hi, e]
+  simp only [UInt32.toBitVec_toUInt64, UInt64.toBitVec_toUInt32, UInt64.toBitVec_shiftRight, BitVec.getLsbD_setWidth]
+  change (_ && (_ && (v.toBitVec >>> 32).getLsbD _)) = _
+  simp only [BitVec.getLsbD_ushiftRight, show 8 * k.toNat + i < 32 by omega, show 8 * k.toNat + i < 64 by omega, decide_true, Bool.true_and]
+  congr 1; omega
+theorem put32 (s : SvmState) (p k : UInt64) (v : UInt32) : s.writeU32 (p + k) v =
+    puts s p [(k, byt v.toUInt64 0), (k + 1, byt v.toUInt64 1), (k + 2, byt v.toUInt64 2), (k + 3, byt v.toUInt64 3)] := by
+  simp only [SvmState.writeU32, SvmState.writeU16, puts, UInt64.add_assoc, byt32_0, byt32_1, byt32_shift _ 0 (by decide), byt32_shift _ 1 (by decide)]
+  rfl
+theorem put64 (s : SvmState) (p k : UInt64) (v : UInt64) : s.writeU64 (p + k) v =
+    puts s p [(k, byt v 0), (k + 1, byt v 1), (k + 2, byt v 2), (k + 3, byt v 3), (k + 4, byt v 4), (k + 5, byt v 5), (k + 6, byt v 6), (k + 7, byt v 7)] := by
+  simp only [SvmState.writeU64, UInt64.add_assoc, put32, puts_puts, List.cons_append, List.nil_append, byt_low v 0 (by decide), byt_low v 1 (by decide),
+    byt_low v 2 (by decide), byt_low v 3 (by decide), byt_high v 0 (by decide), byt_high v 1 (by decide), byt_high v 2 (by decide), byt_high v 3 (by decide)]
+  rfl
+/-- The bytes of a word that was read. -/
+theorem read32_bit (s : SvmState) (a : UInt64) (i : Nat) (hi : i < 32) : (s.readU32 a).toBitVec.getLsbD i =
+    if i < 8 then (s.mem a).toBitVec.getLsbD i else if i < 16 then (s.mem (a + 1)).toBitVec.getLsbD (i - 8)
+    else if i < 24 then (s.mem (a + 2)).toBitVec.getLsbD (i - 16) else (s.mem (a + 3)).toBitVec.getLsbD (i - 24) := by
+  have z (b : UInt8) (k : Nat) (h : 8 ≤ k) : b.toBitVec.getLsbD k = false := BitVec.getLsbD_of_ge _ _ h
+  simp only [SvmState.readU32, UInt32.toBitVec_or, UInt32.toBitVec_shiftLeft, UInt8.toBitVec_toUInt32, BitVec.getLsbD_or, BitVec.getLsbD_setWidth]
+  split
+  · simp [show i < 16 by omega, show i < 24 by omega, *]
+  · split
+    · simp [show i < 24 by omega, *, z _ i (by omega)]
+    · split
+      · simp [*, z _ i (by omega), z _ (i - 8) (by omega)]
+      · simp [*, z _ i (by omega), z _ (i - 8) (by omega), z _ (i - 16) (by omega)]
+theorem byt_read32 (s : SvmState) (a k : UInt64) (h : k.toNat < 4) : byt (s.readU32 a).toUInt64 k = s.mem (a + k) := bits8 fun i hi => by
+  rw [byt_bit _ _ _ (by omega) hi, UInt32.toBitVec_toUInt64, BitVec.getLsbD_setWidth, read32_bit _ _ _ (by omega)]
+  simp only [show 8 * k.toNat + i < 64 by omega, decide_true, Bool.true_and]
+  have c : k.toNat = 0 ∨ k.toNat = 1 ∨ k.toNat = 2 ∨ k.toNat = 3 := by omega
+  rcases c with c | c | c | c
+  · obtain rfl : k = 0 := UInt64.toNat_inj.mp c
+    rw [ite_eq_left (by rw [c]; omega), c, UInt64.add_zero]; congr 1; omega
+  · obtain rfl : k = 1 := UInt64.toNat_inj.mp c
+    rw [ite_eq_right (by rw [c]; omega), ite_eq_left (by rw [c]; omega), c]; congr 1; omega
+  · obtain rfl : k = 2 := UInt64.toNat_inj.mp c
+    rw [ite_eq_right (by rw [c]; omega), ite_eq_right (by rw [c]; omega), ite_eq_left (by rw [c]; omega), c]; congr 1; omega
+  · obtain rfl : k = 3 := UInt64.toNat_inj.mp c
+    rw [ite_eq_right (by rw [c]; omega), ite_eq_right (by rw [c]; omega), ite_eq_right (by rw [c]; omega), c]; congr 1; omega
+theorem byt_or (a b k : UInt64) : byt (a ||| b) k = byt a k ||| byt b k := by rw [byt, UInt64.shiftRight_or, UInt64.toUInt8_or]; rfl
+theorem byt_and (a b k : UInt64) : byt (a &&& b) k = byt a k &&& byt b k := by rw [byt, UInt64.shiftRight_and, UInt64.toUInt8_and]; rfl
+theorem byt_not (a k : UInt64) (h : k.toNat < 8) : byt (~~~a) k = ~~~byt a k := bits8 fun i hi => by
+  rw [byt_bit _ _ _ h hi, UInt64.toBitVec_not, UInt8.toBitVec_not, BitVec.getLsbD_not, BitVec.getLsbD_not, byt_bit _ _ _ h hi]
+  simp only [show 8 * k.toNat + i < 64 by omega, hi]
+theorem byt_shl (a n k : UInt64) (h : k.toNat < 8) (m : n.toNat % 8 = 0 ∧ n.toNat < 64) :
+    byt (a <<< n) k = if k.toNat < n.toNat / 8 then 0 else byt a (UInt64.ofNat (k.toNat - n.toNat / 8)) := bits8 fun i hi => by
+  have sh : (a <<< n).toBitVec.getLsbD (8 * k.toNat + i) = (!decide (8 * k.toNat + i < n.toNat) && a.toBitVec.getLsbD (8 * k.toNat + i - n.toNat)) := by
+    rw [UInt64.toBitVec_shiftLeft, BitVec.shiftLeft_eq', BitVec.getLsbD_shiftLeft]
+    have : (n.toBitVec % 64).toNat = n.toNat := by rw [BitVec.toNat_umod]; exact Nat.mod_eq_of_lt m.2
+    rw [this]; simp only [show 8 * k.toNat + i < 64 by omega, decide_true, Bool.true_and]
+  rw [byt_bit _ _ _ h hi, sh]
+  split
+  · simp only [show 8 * k.toNat + i < n.toNat by omega, decide_true, Bool.not_true, Bool.false_and]
+    exact (BitVec.getLsbD_zero).symm
+  · have e : (UInt64.ofNat (k.toNat - n.toNat / 8)).toNat = k.toNat - n.toNat / 8 := by rw [UInt64.toNat_ofNat']; omega
+    rw [byt_bit _ _ _ (by omega) hi, e]
+    simp only [show ¬ 8 * k.toNat + i < n.toNat by omega, decide_false, Bool.not_false, Bool.true_and]
+    congr 1; omega
+theorem byt_u32 (v : UInt32) (k : UInt64) (h : 4 ≤ k.toNat ∧ k.toNat < 8) : byt v.toUInt64 k = 0 := bits8 fun i hi => by
+  rw [byt_bit _ _ _ h.2 hi, UInt32.toBitVec_toUInt64, BitVec.getLsbD_setWidth, BitVec.getLsbD_of_ge _ _ (by omega), Bool.and_false]
+  exact (BitVec.getLsbD_zero).symm
+theorem byt_u8 (v : UInt8) (k : UInt64) (h : k.toNat < 8) : byt v.toUInt64 k = if k.toNat = 0 then v else 0 := bits8 fun i hi => by
+  rw [byt_bit _ _ _ h hi, UInt8.toBitVec_toUInt64, BitVec.getLsbD_setWidth]
+  split
+  · simp only [show 8 * k.toNat + i < 64 by omega, decide_true, Bool.true_and]; congr 1; omega
+  · rw [BitVec.getLsbD_of_ge _ _ (by omega), Bool.and_false]; exact (BitVec.getLsbD_zero).symm
+theorem byt_read (s : SvmState) (a k : UInt64) (h : k.toNat < 8) : byt (s.readU64 a) k = s.mem (a + k) := by
+  unfold SvmState.readU64
+  rw [byt_or, byt_shl _ _ _ h (by decide)]
+  change _ ||| (if k.toNat < 4 then 0 else byt _ (UInt64.ofNat (k.toNat - 4))) = _
+  split
+  · rename_i l; rw [byt_read32 _ _ _ l, UInt8.or_zero]
+  · have e : UInt64.ofNat (k.toNat - 4) = k - 4 := UInt64.toNat_inj.mp (by
+      rw [UInt64.toNat_ofNat', UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by change 4 ≤ _; omega))]; change _ = _ - 4; omega)
+    have e' : (k - 4).toNat = k.toNat - 4 := by rw [← e, UInt64.toNat_ofNat']; omega
+    rw [e, byt_u32 _ _ (by omega), byt_read32 _ _ _ (by omega), UInt8.zero_or, UInt64.add_assoc, UInt64.add_comm 4, UInt64.sub_add_cancel]
+theorem byt_num (n : Nat) (k : UInt64) (h : k.toNat < 8) : byt (no_index (OfNat.ofNat n)) k = UInt8.ofNat (n % 2 ^ 64 / 2 ^ (8 * k.toNat)) := by
+  apply UInt8.toNat_inj.mp
+  have : (8 * k).toNat % 64 = 8 * k.toNat := by
+    rw [UInt64.toNat_mul]; change 8 * k.toNat % 2 ^ 64 % 64 = _; omega
+  rw [byt, UInt64.toNat_toUInt8, UInt64.toNat_shiftRight, this, Nat.shiftRight_eq_div_pow, UInt8.toNat_ofNat']; rfl
+theorem and_ff (a : UInt8) : a &&& 255 = a := UInt8.and_neg_one
+theorem and_not_ff (a : UInt8) : a &&& ~~~255 = 0 := UInt8.and_zero ..
+theorem and_not_zero (a : UInt8) : a &&& ~~~0 = a := UInt8.and_neg_one
+
+/-! Runs of stores by words: `n` counts words from `p`; a store of a part is a change of its word. -/
+def word (s : SvmState) (p : UInt64) (n : Nat) : UInt64 := s.readU64 (p + UInt64.ofNat (8 * n))
+def runw (s : SvmState) (p : UInt64) : List (Nat × (UInt64 → UInt64)) → SvmState
+  | [] => s
+  | w :: l => runw (s.writeU64 (p + UInt64.ofNat (8 * w.1)) (w.2 (word s p w.1))) p l
+def gotw (n : Nat) (d : UInt64) : List (Nat × (UInt64 → UInt64)) → UInt64
+  | [] => d
+  | w :: l => gotw n (if n = w.1 then w.2 d else d) l
+def small : List (Nat × (UInt64 → UInt64)) → Prop
+  | [] => True
+  | w :: l => w.1 < 2 ^ 61 ∧ small l
+def agreew (d : Nat → UInt64) (l l' : List (Nat × (UInt64 → UInt64))) : List (Nat × (UInt64 → UInt64)) → Prop
+  | [] => True
+  | w :: ks => gotw w.1 (d w.1) l = gotw w.1 (d w.1) l' ∧ agreew d l l' ks
+theorem word_eq {a b : UInt64} (h : ∀ k : UInt64, k.toNat < 8 → byt a k = byt b k) : a = b := by
+  refine UInt64.toBitVec_inj.mp (BitVec.eq_of_getLsbD_eq fun i hi => ?_)
+  have e : (UInt64.ofNat (i / 8)).toNat = i / 8 := by rw [UInt64.toNat_ofNat']; omega
+  have := congrArg (·.toBitVec.getLsbD (i % 8)) (h (UInt64.ofNat (i / 8)) (by omega))
+  rw [byt_bit _ _ _ (by omega) (by omega), byt_bit _ _ _ (by omega) (by omega), e, Nat.div_add_mod] at this
+  exact this
+theorem eight {P : UInt64 → Prop} (h : P 0 ∧ P 1 ∧ P 2 ∧ P 3 ∧ P 4 ∧ P 5 ∧ P 6 ∧ P 7) (k : UInt64) (hk : k.toNat < 8) : P k := by
+  have c : k.toNat = 0 ∨ k.toNat = 1 ∨ k.toNat = 2 ∨ k.toNat = 3 ∨ k.toNat = 4 ∨ k.toNat = 5 ∨ k.toNat = 6 ∨ k.toNat = 7 := by omega
+  obtain ⟨h0, h1, h2, h3, h4, h5, h6, h7⟩ := h
+  rcases c with c | c | c | c | c | c | c | c
+  · exact (UInt64.toNat_inj.mp c : k = 0) ▸ h0
+  · exact (UInt64.toNat_inj.mp c : k = 1) ▸ h1
+  · exact (UInt64.toNat_inj.mp c : k = 2) ▸ h2
+  · exact (UInt64.toNat_inj.mp c : k = 3) ▸ h3
+  · exact (UInt64.toNat_inj.mp c : k = 4) ▸ h4
+  · exact (UInt64.toNat_inj.mp c : k = 5) ▸ h5
+  · exact (UInt64.toNat_inj.mp c : k = 6) ▸ h6
+  · exact (UInt64.toNat_inj.mp c : k = 7) ▸ h7
+theorem bytes_eq {a b : UInt64} (h : byt a 0 = byt b 0 ∧ byt a 1 = byt b 1 ∧ byt a 2 = byt b 2 ∧ byt a 3 = byt b 3 ∧ byt a 4 = byt b 4 ∧ byt a 5 = byt b 5 ∧
+    byt a 6 = byt b 6 ∧ byt a 7 = byt b 7) : a = b := word_eq (eight h)
+theorem mem_put (s : SvmState) (q k v : UInt64) : (s.writeU64 q v).mem (q + k) = if k.toNat < 8 then byt v k else s.mem (q + k) := by
+  have := puts_mem s q k [(0, byt v 0), (0 + 1, byt v 1), (0 + 2, byt v 2), (0 + 3, byt v 3), (0 + 4, byt v 4), (0 + 5, byt v 5), (0 + 6, byt v 6), (0 + 7, byt v 7)]
+  rw [← put64, UInt64.add_zero] at this
+  rw [this]
+  split
+  · rename_i h; exact eight (P := fun k => got k (s.mem (q + k)) _ = byt v k) ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩ k h
+  · rename_i h
+    have n (j : UInt64) (hj : j.toNat < 8) : ¬ k.toNat = j.toNat := by omega
+    simp only [got, n (0) (by decide), n (0 + 1) (by decide), n (0 + 2) (by decide), n (0 + 3) (by decide), n (0 + 4) (by decide), n (0 + 5) (by decide),
+      n (0 + 6) (by decide), n (0 + 7) (by decide), ite_false]
+theorem word_put (s : SvmState) (p : UInt64) (n j : Nat) (v : UInt64) (hn : n < 2 ^ 61) (hj : j < 2 ^ 61) :
+    word (s.writeU64 (p + UInt64.ofNat (8 * j)) v) p n = if n = j then v else word s p n := by
+  refine word_eq fun k hk => ?_
+  rw [word, byt_read _ _ _ hk]
+  have e : p + UInt64.ofNat (8 * n) + k = p + UInt64.ofNat (8 * j) + (UInt64.ofNat (8 * n) - UInt64.ofNat (8 * j) + k) := by
+    rw [UInt64.add_assoc p (UInt64.ofNat (8 * j)), ← UInt64.add_assoc (UInt64.ofNat (8 * j)), UInt64.add_comm (UInt64.ofNat (8 * j)), UInt64.sub_add_cancel, UInt64.add_assoc]
+  rw [e, mem_put, ← e]
+  by_cases c : n = j
+  · subst c
+    rw [UInt64.sub_self, UInt64.zero_add, ite_eq_left hk, ite_eq_left rfl]
+  · rw [ite_eq_right c, ite_eq_right, word, byt_read _ _ _ hk]
+    rw [UInt64.toNat_add, UInt64.toNat_sub, UInt64.toNat_ofNat', UInt64.toNat_ofNat']
+    omega
+theorem runw_word (s : SvmState) (p : UInt64) (n : Nat) (l) (hn : n < 2 ^ 61) (h : small l) : word (runw s p l) p n = gotw n (word s p n) l := by
+  induction l generalizing s with
+  | nil => rfl
+  | cons w l ih => rw [runw, gotw, ih _ h.2, word_put _ _ _ _ _ hn h.1]; congr 1; split <;> simp_all
+theorem runw_rest (s : SvmState) (p : UInt64) (l) : runw s p l = { s with mem := (runw s p l).mem } := by
+  induction l generalizing s with
+  | nil => rfl
+  | cons w l ih => rw [runw, ih]; rfl
+theorem gotw_none (n : Nat) (d : UInt64) (l) (h : ∀ w ∈ l, n ≠ w.1) : gotw n d l = d := by
+  induction l with
+  | nil => rfl
+  | cons w l ih => rw [gotw, ite_eq_right (h w (.head _)), ih fun x hx => h x (.tail _ hx)]
+theorem agreew_all {d l l'} {ks : List (Nat × (UInt64 → UInt64))} (h : agreew d l l' ks) : ∀ w ∈ ks, gotw w.1 (d w.1) l = gotw w.1 (d w.1) l' := by
+  induction ks with
+  | nil => exact fun _ h => nomatch h
+  | cons w ks ih => intro x hx; cases hx with
+    | head => exact h.1
+    | tail _ m => exact ih h.2 x m
+/-- Two runs of stores from the same state leave the same memory, if every word that one of them writes ends the same. -/
+theorem stores_same {s s' : SvmState} {p : UInt64} {l l'} (e : s = s') (m : small l) (m' : small l') (h : agreew (word s p) l l' (l ++ l')) :
+    runw s p l = runw s' p l' := by
+  subst e
+  have all (n : Nat) (hn : n < 2 ^ 61) : word (runw s p l) p n = word (runw s p l') p n := by
+    rw [runw_word _ _ _ _ hn m, runw_word _ _ _ _ hn m']
+    by_cases x : ∃ w ∈ l ++ l', n = w.1
+    · obtain ⟨w, hw, rfl⟩ := x; exact agreew_all h w hw
+    · have no : ∀ w ∈ l ++ l', n ≠ w.1 := fun w hw e => x ⟨w, hw, e⟩
+      rw [gotw_none _ _ _ fun w hw => no w (List.mem_append_left _ hw), gotw_none _ _ _ fun w hw => no w (List.mem_append_right _ hw)]
+  rw [runw_rest s p l, runw_rest s p l']
+  congr 1
+  funext a
+  have lt := (a - p).toNat_lt
+  have k : (UInt64.ofNat ((a - p).toNat % 8)).toNat < 8 := by rw [UInt64.toNat_ofNat']; omega
+  have := congrArg (byt · (UInt64.ofNat ((a - p).toNat % 8))) (all ((a - p).toNat / 8) (by omega))
+  rw [word, word, byt_read _ _ _ k, byt_read _ _ _ k, UInt64.add_assoc, ← UInt64.ofNat_add, Nat.div_add_mod, UInt64.ofNat_toNat, UInt64.add_comm p, UInt64.sub_add_cancel] at this
+  exact this
+theorem runw_read (s : SvmState) (p k : UInt64) (l) (h : k.toNat % 8 = 0) (m : small l) : (runw s p l).readU64 (p + k) = gotw (k.toNat / 8) (word s p (k.toNat / 8)) l := by
+  have := k.toNat_lt
+  rw [← runw_word _ _ _ _ (by omega) m, word]; congr 1
+  rw [show 8 * (k.toNat / 8) = k.toNat by omega, UInt64.ofNat_toNat]
+theorem runw_runw (s : SvmState) (p : UInt64) (l l') : runw (runw s p l) p l' = runw s p (l ++ l') := by
+  induction l generalizing s with
+  | nil => rfl
+  | cons w l ih => exact ih _
+def set8 (i : UInt64) (v : UInt8) (w : UInt64) : UInt64 := (w &&& ~~~((255 : UInt64) <<< (8 * i))) ||| v.toUInt64 <<< (8 * i)
+def set32 (i : UInt64) (v : UInt32) (w : UInt64) : UInt64 := (w &&& ~~~((0xFFFFFFFF : UInt64) <<< (8 * i))) ||| v.toUInt64 <<< (8 * i)
+theorem byt_set8 (i : UInt64) (v : UInt8) (w k : UInt64) (hi : i.toNat < 8) (hk : k.toNat < 8) :
+    byt (set8 i v w) k = if k.toNat = i.toNat then v else byt w k := by
+  have m : (8 * i).toNat = 8 * i.toNat := by rw [UInt64.toNat_mul]; change 8 * i.toNat % 2 ^ 64 = _; omega
+  have a (h : ¬ k.toNat < i.toNat) : (UInt64.ofNat (k.toNat - i.toNat)).toNat = k.toNat - i.toNat := by rw [UInt64.toNat_ofNat']; omega
+  rw [set8, byt_or, byt_and, byt_not _ _ hk, byt_shl _ _ _ hk (by omega), byt_shl _ _ _ hk (by omega), m, Nat.mul_div_cancel_left _ (by decide)]
+  split
+  · rw [ite_eq_right (by omega)]; exact (UInt8.or_zero ..).trans (UInt8.and_neg_one ..)
+  · rename_i h
+    rw [byt_u8 _ _ (by rw [a h]; omega), a h]
+    split
+    · rename_i c
+      have c : k.toNat = i.toNat := by omega
+      rw [ite_eq_left c, UInt64.toNat_inj.mp (show (UInt64.ofNat (k.toNat - i.toNat)).toNat = (0 : UInt64).toNat by rw [a h, c, Nat.sub_self]; rfl)]
+      exact (congrArg (· ||| v) (UInt8.and_zero ..)).trans (UInt8.zero_or ..)
+    · rename_i c
+      rw [ite_eq_right (by omega), show byt 255 (UInt64.ofNat (k.toNat - i.toNat)) = 0 from by
+        refine (byt_u8 255 _ (by rw [a h]; omega)).trans (ite_eq_right (by rw [a h]; exact c))]
+      exact (UInt8.or_zero ..).trans (UInt8.and_neg_one ..)
+theorem byt_set32 (i : UInt64) (v : UInt32) (w k : UInt64) (hi : i = 0 ∨ i = 4) (hk : k.toNat < 8) :
+    byt (set32 i v w) k = if i.toNat ≤ k.toNat ∧ k.toNat < i.toNat + 4 then byt v.toUInt64 (UInt64.ofNat (k.toNat - i.toNat)) else byt w k := by
+  have f (x : UInt8) : (x &&& ~~~(255 : UInt8)) = 0 := UInt8.and_zero ..
+  have g (x : UInt8) : (x &&& ~~~(0 : UInt8)) = x := UInt8.and_neg_one ..
+  rw [set32, byt_or, byt_and, byt_not _ _ hk]
+  revert k
+  rcases hi with rfl | rfl
+  · refine eight ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    iterate 4 rw [byt_shl _ _ _ (by decide) (by decide), ite_eq_right (by decide), byt_shl _ _ _ (by decide) (by decide), ite_eq_right (by decide), ite_eq_left (by decide)]; exact (congrArg (· ||| _) (f _)).trans (UInt8.zero_or ..)
+    iterate 4 rw [byt_shl _ _ _ (by decide) (by decide), ite_eq_right (by decide), byt_shl _ _ _ (by decide) (by decide), ite_eq_right (by decide), ite_eq_right (by decide), byt_u32 _ _ (by decide)]; exact (UInt8.or_zero ..).trans (g _)
+  · refine eight ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    iterate 4 rw [byt_shl _ _ _ (by decide) (by decide), ite_eq_left (by decide), byt_shl _ _ _ (by decide) (by decide), ite_eq_left (by decide), ite_eq_right (by decide)]; exact (UInt8.or_zero ..).trans (g _)
+    iterate 4 rw [byt_shl _ _ _ (by decide) (by decide), ite_eq_right (by decide), byt_shl _ _ _ (by decide) (by decide), ite_eq_right (by decide), ite_eq_left (by decide)]; exact (congrArg (· ||| _) (f _)).trans (UInt8.zero_or ..)
+/-- A state is known by its bytes, counted from any `q`. -/
+theorem state_eq {s t : SvmState} {q : UInt64} (r : s = { t with mem := s.mem }) (h : ∀ k, s.mem (q + k) = t.mem (q + k)) : s = t := by
+  rw [r]; congr 1; funext a
+  have := h (a - q)
+  rwa [UInt64.add_comm q, UInt64.sub_add_cancel] at this
+theorem parts (p k : UInt64) : p + k = p + UInt64.ofNat (8 * (k.toNat / 8)) + UInt64.ofNat (k.toNat % 8) := by
+  rw [UInt64.add_assoc, ← UInt64.ofNat_add, Nat.div_add_mod, UInt64.ofNat_toNat]
+theorem store64 (s : SvmState) (p k v : UInt64) (h : k.toNat % 8 = 0) : s.writeU64 (p + k) v = runw s p [(k.toNat / 8, fun _ => v)] := by
+  rw [parts p k, h]; exact congrArg (s.writeU64 · v) (UInt64.add_zero _)
+theorem store8 (s : SvmState) (p k : UInt64) (v : UInt8) : s.writeU8 (p + k) v = runw s p [(k.toNat / 8, set8 (UInt64.ofNat (k.toNat % 8)) v)] := by
+  have i : (UInt64.ofNat (k.toNat % 8)).toNat < 8 := by rw [UInt64.toNat_ofNat']; omega
+  rw [parts p k]
+  refine state_eq (q := p + UInt64.ofNat (8 * (k.toNat / 8))) rfl fun j => ?_
+  rw [runw, runw, mem_put]
+  change (if _ == _ then _ else _) = _
+  rw [show ∀ x y : UInt64, (if (x == y) = true then v else s.mem x) = if x = y then v else s.mem x from fun x y => by simp only [beq_iff_eq]]
+  simp only [UInt64.add_right_inj]
+  simp only [← UInt64.toNat_inj]
+  split
+  · rename_i h; rw [ite_eq_left (by omega), byt_set8 _ _ _ _ i (by omega), ite_eq_left h]
+  · rename_i h
+    split
+    · rename_i l; rw [byt_set8 _ _ _ _ i l, ite_eq_right h, word, byt_read _ _ _ l]
+    · rfl
+theorem store32 (s : SvmState) (p k : UInt64) (v : UInt32) (h : k.toNat % 8 = 0 ∨ k.toNat % 8 = 4) :
+    s.writeU32 (p + k) v = runw s p [(k.toNat / 8, set32 (UInt64.ofNat (k.toNat % 8)) v)] := by
+  rw [parts p k]
+  refine state_eq (q := p + UInt64.ofNat (8 * (k.toNat / 8))) rfl fun j => ?_
+  rw [runw, runw, mem_put, put32, puts_mem]
+  by_cases l : j.toNat < 8
+  · rw [ite_eq_left l, word, byt_set32 _ _ _ _ (by rcases h with h | h <;> rw [h] <;> decide) l, byt_read _ _ _ l]
+    revert j
+    rcases h with h | h <;> rw [h] <;> exact eight ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · rw [ite_eq_right l]
+    rcases h with h | h <;> rw [h]
+    · have n (a : UInt64) (hj : a.toNat < 8) : ¬ j.toNat = a.toNat := by omega
+      simp only [got, n (UInt64.ofNat 0) (by decide), n (UInt64.ofNat 0 + 1) (by decide), n (UInt64.ofNat 0 + 2) (by decide), n (UInt64.ofNat 0 + 3) (by decide), ite_false]
+    · have n (a : UInt64) (hj : a.toNat < 8) : ¬ j.toNat = a.toNat := by omega
+      simp only [got, n (UInt64.ofNat 4) (by decide), n (UInt64.ofNat 4 + 1) (by decide), n (UInt64.ofNat 4 + 2) (by decide), n (UInt64.ofNat 4 + 3) (by decide), ite_false]
+/-- Zeros in `n` words. -/
+def fill (s : SvmState) (p o : UInt64) : Nat → SvmState
+  | 0 => s
+  | n + 1 => fill (s.writeU64 (p + o) 0) p (o + 8) n
+theorem fills (n : Nat) (s : SvmState) (p o w : UInt64) (h : w.toNat = n) : CPI.zeroWords p o w s = .ok () (fill s p o n) := by
+  induction n generalizing s o w with
+  | zero => obtain rfl : w = 0 := UInt64.toNat_inj.mp h
+            unfold CPI.zeroWords; rfl
+  | succ n ih =>
+    have z : ¬ (w == 0) = true := fun e => by rw [beq_iff_eq.mp e] at h; exact absurd h (Nat.succ_ne_zero n).symm
+    have l : (w - 1).toNat = n := by rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by change 1 ≤ _; omega))]; change w.toNat - 1 = n; omega
+    unfold CPI.zeroWords
+    rw [dite_eq_right z]
+    exact ih _ _ _ l
+theorem run_fill {β : Type} {s : SvmState} {p o w : UInt64} {f : Unit → SolanaM β} (n : Nat) (h : w.toNat = n) : At (CPI.zeroWords p o w >>= f) s = At (f ()) (fill s p o n) := by
+  change SolanaM.bind _ f s = _
+  unfold SolanaM.bind; rw [fills n _ _ _ _ h]
+theorem last_fill {s : SvmState} {p o w : UInt64} (n : Nat) (h : w.toNat = n) : At (CPI.zeroWords p o w) s = .ok () (fill s p o n) := fills n _ _ _ _ h
+theorem ends_in {β : Type} {a b : β} {s s' : SvmState} (e : s = s') (g : SvmStep.ok a s' = SvmStep.ok b s') : SvmStep.ok a s = SvmStep.ok b s' := by rw [e]; exact g
+theorem runs_in {β : Type} {m n : SolanaM β} {s s' : SvmState} (e : s = s') (g : At m s' = At n s') : At m s = At n s' := by rw [e]; exact g
+-- Runs of stores to one place after another: word by word, and byte by byte where a word is written differently.
+syntax "port_words" : tactic
+macro_rules | `(tactic| port_words) => `(tactic| (
+  refine stores_same (by first | with_reducible rfl | port_words) (by simp only [small]; decide) (by simp only [small]; decide) ?_
+  simp only [agreew, gotw, List.cons_append, List.nil_append, Nat.reduceEqDiff, reduceIte, true_and, and_true]
+  repeat' apply And.intro
+  all_goals first | with_reducible rfl | (refine bytes_eq ?_; simp (config := {decide := true}) only [byt_set8, byt_set32, word, byt_or, byt_and, byt_not, byt_shl, byt_u8,
+    byt_u32, byt_read, byt_read32, byt_num, byt_low, byt_high, LeanSVM.SvmState.readU8, UInt64.reduceToNat, UInt64.toNat_shiftLeft, UInt64.toNat_mul, Nat.reduceShiftLeft, Nat.reduceSub, Nat.reduceLT, UInt64.add_assoc, UInt64.reduceAdd,
+    UInt64.reduceOfNat, UInt8.reduceOfNat, Nat.reduceMul, Nat.reducePow, Nat.reduceDiv, Nat.reduceMod, and_ff, and_not_ff, and_not_zero, UInt8.and_zero, UInt8.or_zero, UInt8.zero_or, reduceIte, true_and, and_true])))
+macro "port_stores" "[" ls:Lean.Parser.Tactic.simpLemma,* "]" : tactic => `(tactic| (
+  simp (config := {decide := true}) only [fill, store64, store32, store8, runw_runw, runw_read, small, gotw, List.cons_append, List.nil_append, UInt64.reduceToNat, UInt64.reduceAdd, Nat.reduceDiv, Nat.reduceMod,
+    Nat.reduceEqDiff, reduceIte, UInt64.reduceOfNat, $ls,*]
+  port_words))
+end Stores
 -- end of helpers
 
 def consts (e : Expr) : NameSet := e.foldConsts {} fun n s => s.insert n
@@ -214,7 +592,16 @@ def runs : Name → Option (String × String)
 def play (t : String) : TacticM Bool := do
   match Parser.runParserCategory (← getEnv) `tactic (t.replace "@" "PortEq.") with
   | .error e => throwError "{e}\n{t}"
-  | .ok t => return (← observing? (evalTactic t)).isSome
+  | .ok t =>
+    let before ← saveState
+    try
+      Term.withoutErrToSorry <| withoutRecover <| evalTactic t
+      -- an unfinished `by` inside a step is only logged
+      if (← Core.getMessageLog).hasErrors then throwError "unfinished\n{(← (← Core.getMessageLog).toList.mapM fun m => m.toString)}"
+      return true
+    catch e =>
+      if let some f ← IO.getEnv "PORT_WHY" then (← IO.FS.Handle.mk f .append).putStrLn s!"{t.reprint.getD ""}\n=> {← e.toMessageData.toString}\n"
+      before.restore; return false
 
 /-- What to open in an action: the names in front, all that only this side mentions, or the function whatever the other side says. -/
 inductive Open where | front | all | name
@@ -248,12 +635,24 @@ def isRecord (n : Name) : MetaM Bool := do
   let some c := env.find? n | return false
   forallTelescope c.type fun _ t => return t.getAppFn.constName?.any fun s => isStructure env s && [`LeanSVM, `Percolator].contains s.getRoot
 
+/-- How many words a zero fill writes, if that is fixed. -/
+def filled (m : Expr) : MetaM (Option Nat) := do
+  if !m.isAppOf ``LeanSVM.CPI.zeroWords then return none
+  let some w := m.getAppArgs[2]? | return none
+  if w.hasFVar || w.hasMVar then return none
+  let n ← withTransparency .all <| whnf (mkApp (mkConst ``UInt64.toNat) w)
+  return if let some n := n.rawNatLit? then some n else n.nat?
+/-- The state behind a side, and how to speak of it. -/
+def stateOf (e : Expr) : Option (Expr × String) :=
+  if e.isAppOfArity ``At 3 then some (e.getArg! 2, "runs_in") else if e.isAppOfArity ``LeanSVM.SvmStep.ok 3 then some (e.getArg! 2, "ends_in") else none
+
 structure Walk where
   base : String
   lines : IO.Ref (Array String)
   left : IO.Ref Nat              -- steps that may still be made
   again : IO.Ref Nat             -- continuations that may still be compared in place, once per use
   same : IO.Ref (List (String × Nat)) -- continuations already compared, with their number of arguments
+  apart : IO.Ref (List (Expr × Expr)) -- states that the rules for stores did not make equal
   names : IO.Ref Nat             -- names given to shared continuations
 def Walk.say (w : Walk) (depth : Nat) (t : String) : TacticM Unit := w.lines.modify (·.push ("".pushn ' ' (2 * depth) ++ t.replace "@" "PortEq."))
 def Walk.does (w : Walk) (depth : Nat) (t : String) : TacticM Bool := do
@@ -276,7 +675,11 @@ partial def lets (e : Expr) : MetaM (Option (Bool × Nat)) := do
   if f.isLet then
     let some k := kind f | return none
     return some (k, count k f)
-  if f.isConstOf ``Bind.bind && e.getAppNumArgs == 6 then lets (e.getArg! 4) else return none
+  if f.isConstOf ``Bind.bind && e.getAppNumArgs == 6 then return ← lets (e.getArg! 4)
+  -- a query that starts with a value: `run (have x := v; q) i`
+  if f.isConstOf `LeanSVM.Verify.Query.run then
+    for a in e.getAppArgs do if a.getAppFn.consumeMData.isLet then return ← lets a
+  return none
 where
   kind : Expr → Option Bool
     | .letE _ t _ _ _ => some (isJump t)
@@ -445,12 +848,14 @@ partial def Walk.go (w : Walk) (depth : Nat) : TacticM Unit := do
     match v with
     | .bind m =>
       if let some (one, _) := runs m.getAppFn.constName then if ← next (side left s!"@{one}") then return
+      if let some n ← filled m then if ← next (side left s!"(@run_fill {n} (by decide))") then return
       if m.isAppOf ``LeanSVM.SolanaM.require then
         let c ← whnfR (m.getArg! 0)
         let e := if c.isAppOf ``and || c.isAppOf ``Bool.and then "check_and" else if c.isAppOf ``Decidable.decide then "check_prop" else "run_check"
         if ← next (side left s!"@{e}") then return
     | .last m =>
       if let some (_, one) := runs m.getAppFn.constName then if one != "" then if ← next (side left s!"@{one}") then return
+      if let some n ← filled m then if ← next (side left s!"(@last_fill {n} (by decide))") then return
       if m.isAppOf ``LeanSVM.SolanaM.require then if ← next (side left "@last_check") then return
       if m.isAppOf ``ite then if ← next (side left "@run_ite") then return
     | .cond c =>
@@ -463,6 +868,22 @@ partial def Walk.go (w : Walk) (depth : Nat) : TacticM Unit := do
       let known ← knows no
       if known then if ← next (side left "(@if_no (by assumption))") then return
     | .done | .wait => pure ()
+  -- the same action or the end on both sides, after stores that are written differently
+  if let (some (s, how), some (s', how')) := (stateOf l, stateOf r) then
+    let sameHead := match a, b with
+      | .bind m, .bind m' | .last m, .last m' => m.getAppFn.constName? == m'.getAppFn.constName?
+      | .done, .done => true
+      | _, _ => false
+    if s != s' && how == how' && sameHead && !(← w.apart.get).contains (s, s') then
+      let (S, S') := (consts s, consts s')
+      let mut names := #[]
+      for n in (S'.toList.foldl (·.insert ·) S).toList do
+        let some c := (← getEnv).find? n | continue
+        -- offsets, and what only one side mentions
+        if n.getRoot == `Percolator && c.type.isConstOf ``UInt64 && c.hasValue then names := names.push n
+        else if S.contains n != S'.contains n then if ← unfoldable false n then names := names.push n
+      if ← next s!"refine @{how} (by port_stores [{", ".intercalate (names.map toString).toList}]) ?_" then return
+      w.apart.modify ((s, s') :: ·)
   -- the same action on both sides
   match a, b with
   | .bind _, .bind _ =>
@@ -584,7 +1005,7 @@ elab "port_eq" : tactic => do
       evalTactic (← `(tactic| first | rfl | decide | fail "port_eq: not equal by computing"))
       writeScript #["first | rfl | decide"]; return
   let here := baseLemmas.filter (← getEnv).contains
-  let w : Walk := { base := baseText here, lines := ← IO.mkRef #[], left := ← IO.mkRef 3000, names := ← IO.mkRef 0, again := ← IO.mkRef 4, same := ← IO.mkRef [] }
+  let w : Walk := { base := baseText here, lines := ← IO.mkRef #[], left := ← IO.mkRef 3000, names := ← IO.mkRef 0, again := ← IO.mkRef 4, apart := ← IO.mkRef [], same := ← IO.mkRef [] }
   let _ ← w.does 0 "funext s"
   let _ ← w.does 0 "change @At _ s = @At _ s"
   w.go 0

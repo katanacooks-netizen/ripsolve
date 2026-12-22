@@ -5,11 +5,20 @@ port.py --helpers DIR                           what the old texts reach and wha
 port.py --collect DIR OUT HANDLER..             answers, and OUT with the proofs that were found"""
 import json, os, re, struct, subprocess, sys
 OPTIONS = ['set_option linter.unusedSimpArgs false', 'set_option maxRecDepth 8000', 'set_option maxHeartbeats 4000000']
-def lemmas(tool):
+def lemmas(tool, stores):
     """The lemmas of a tool as they stand in the finished file."""
     text = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), tool + '.lean')).read()
-    text = re.search(r'-- helpers.*?\n(.*?)-- end of helpers', text, re.S)[1].replace('\ntheorem', '\nprivate theorem').replace('theorem ', 'private theorem ', 1).strip()
-    return f'namespace {tool}\n{text}\nend {tool}\n\n'
+    text = re.search(r'-- helpers.*?\n(.*?)-- end of helpers', text, re.S)[1].strip()
+    # nothing of it is visible outside the file
+    text = re.sub(r'^(theorem|def|abbrev)\b', r'private \1', text, flags=re.M)
+    text = re.sub(r'^(macro|syntax|macro_rules)\b', r'local \1', text, flags=re.M)
+    if not stores: text = re.sub(r'\n/-! Stores:.*?\nend Stores', '', text, flags=re.S)
+    # a local macro ends with its namespace, so these stand behind it
+    macros = '\n'.join(re.findall(r'^local (?:syntax|macro).*?(?=\n(?:/--|local |private |end )|\Z)', text, re.M | re.S))
+    for m in re.findall(r'^local (?:syntax|macro).*?(?=\n(?:/--|local |private |end )|\Z)', text, re.M | re.S): text = text.replace(m + '\n', '')
+    own = '|'.join(re.findall(r'^private (?:theorem|def|abbrev) (\w+)', text, re.M))
+    macros = re.sub(rf'(?<![\w.])({own})(?![\w.])', rf'{tool}.\1', macros) + '\n' if macros else ''
+    return f'namespace {tool}\n{text}\nend {tool}\n{macros}\n'
 
 
 DECL = r'((?:(?:private|protected|noncomputable|partial|unsafe|nonrec|scoped|local)\s+)*)(def|abbrev|structure|class|inductive|instance|theorem|lemma|opaque|axiom)\b\s*([^\s:({\[]*)'
@@ -266,7 +275,7 @@ def collect(d, out, *names):
         else: keep.append(n); keep += [h for h in seen if h in proofs and h not in keep]; print(f'same {n}')
     done = [n for n in names if n in keep]
     if not done: return 4 if idle else 1
-    space = read(done[0] + '.space'); text = '/- Written by ripsolve port.sh: ported handlers equal their text before the port. -/\n' + '\n'.join(l for l in read(done[0] + '.top').split('\n') if l.startswith('import ')) + '\n' + ''.join(lemmas(t) for t in ('PortEq', 'PortEqWhole') if any(t + '.' in proofs[n] for n in keep)) + '\n'.join(l for l in read(done[0] + '.top').split('\n') if not l.startswith('import ')) + '\n\n' + '\n\n'.join(proofs[n] for n in done) + f'\n\nend {space}\n'
+    space = read(done[0] + '.space'); text = '/- Written by ripsolve port.sh: ported handlers equal their text before the port. -/\n' + '\n'.join(l for l in read(done[0] + '.top').split('\n') if l.startswith('import ')) + '\n' + ''.join(lemmas(t, any('port_stores' in proofs[n] or 'run_fill' in proofs[n] or 'last_fill' in proofs[n] for n in keep)) for t in ('PortEq', 'PortEqWhole') if any(t + '.' in proofs[n] for n in keep)) + '\n'.join(l for l in read(done[0] + '.top').split('\n') if not l.startswith('import ')) + '\n\n' + '\n\n'.join(proofs[n] for n in done) + f'\n\nend {space}\n'
     for h in keep:
         if h not in names: text += '\n' + '\n'.join(l for l in read(h + '.top').split('\n') if not l.startswith('import ')) + f'\n{proofs[h]}\nend {read(h + ".space")}\n'
     os.makedirs(os.path.dirname(out), exist_ok=True); open(out, 'w').write(text)

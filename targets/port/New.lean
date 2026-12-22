@@ -138,4 +138,53 @@ def same_record (p q : Ptr) : SolanaM Unit := recordPart (cursor p q)
 def idle_sameText (p : Ptr) : SolanaM Unit := do
   let a ← loadU64 p 8
   storeU64 p 16 a
+
+def same_stores (p q : Ptr) : SolanaM Unit := do
+  let a ← loadU64 q 0
+  let b ← loadU8 q 9
+  let c ← loadU32 q 12
+  let d ← loadU32 q 16
+  let w ← loadU64 p 0
+  storeU64 p 0 ((w &&& ~~~((0xFF : UInt64) <<< 40)) ||| (b.toUInt64 <<< 40))
+  storeU64 p 16 a
+  storeU64 p 24 (c.toUInt64 ||| (d.toUInt64 <<< 32))
+  log64 a 1 2 3 4
+  storeU64 p 32 c.toUInt64
+def same_zeroFill (p q : Ptr) : SolanaM Unit := do
+  let a ← loadU64 q 0
+  let b ← loadU8 q 9
+  storeU64 p 0 ((77 : UInt64) ||| (b.toUInt64 <<< 32))
+  storeU64 p 8 0
+  storeU64 p 16 0
+  storeU64 p 24 a
+  storeU64 p 32 0
+  storeU64 p 40 0
+  log64 a 1 2 3 4
+def open_overlap (p : Ptr) (a : UInt64) (b : UInt32) : SolanaM Unit := do
+  storeU32 p 12 b
+  storeU64 p 8 a
+def open_neighbour (p : Ptr) (b : UInt8) : SolanaM Unit := do
+  let w ← loadU64 p 0
+  storeU64 p 0 ((w &&& ~~~((0xFFFF : UInt64) <<< 32)) ||| (b.toUInt64 <<< 32))
+def open_shortFill (p : Ptr) (a : UInt64) : SolanaM Unit := do
+  storeU64 p 0 a
+  storeU64 p 8 0
+  storeU64 p 16 0
+def open_otherAccount (p q : Ptr) (a b : UInt64) : SolanaM Unit := do
+  storeU64 q 8 b
+  storeU64 p 8 a
+def open_readBetween (p q : Ptr) (a : UInt64) : SolanaM Unit := do
+  let b ← loadU64 q 0
+  storeU64 p 8 a
+  storeU64 p 16 b
+
+/-! A value named inside a query. -/
+def argQ : Query (Fin 1) 16 UInt64 := do
+  let a ← Query.arg 8
+  let twice := a * 2
+  Query.check (twice > 4 && twice <= (← Query.ixLen)) 7
+  return a
+def same_queryValue (p : Ptr) (ix : LeanSVM.ByteSlice) : SolanaM Unit := do
+  let a ← argQ.run ⟨fun _ => p, ix, p⟩
+  storeU64 p 16 a
 end Percolator.Tiny

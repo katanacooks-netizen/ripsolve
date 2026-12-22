@@ -29,7 +29,11 @@ How it works: both versions are walked action by action. The same action on both
 where the two differ, and what follows an `if` is compared once, not once per branch. If that
 fails, the whole handler is simplified at once, which was the first method. A stopped run takes its Lean processes with it.
 
-Checked on real ports, each against the commit before it (`targets/port/landed.sh PROJECT..`): the five Reward handlers, both of the oracle adapter, EWMA `Init`,
-Matcher `InitPropAmm`. Still open: independent stores in another order, a byte stored as part of a word (EWMA `Crank` and `TriggerSettle`, Matcher `UpdatePropAmm`), fields
-stored over a zero fill against one store per word (Insurance `InitPool`), Incentives `InitEpochPool` (reads `cfg`'s key before the stores, not after the
-first one). `targets/port/run.sh PROJECT` tests this tool.
+**Stores.** Two runs of stores to one account are the same if every word ends the same, whatever the order: a byte or `u32` against the patched word, two
+`u32` against one `u64`, a zero fill of fixed length against one store per word. This holds for every memory. Not covered: offsets that are not known numbers
+or not aligned, `u16`, and stores to *two* accounts in another order; in some memory the two could overlap, so such a pair is really different.
+The same goes for a read of one account that has moved over a store to another.
+
+Checked on real ports, each against the commit before it (`targets/port/landed.sh PROJECT..`): the five Reward handlers, both of the oracle adapter, the
+three of the EWMA oracle, the three of the Matcher. Still open: Insurance `InitPool` and Incentives `InitEpochPool`. Both read keys of other accounts before
+the stores that they stood between, which is only the same on real transactions. `targets/port/run.sh PROJECT` tests this tool.

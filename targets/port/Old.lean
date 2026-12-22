@@ -123,4 +123,46 @@ def same_record (p q : Ptr) : SolanaM Unit := do
 def idle_sameText (p : Ptr) : SolanaM Unit := do
   let a ← loadU64 p 8
   storeU64 p 16 a
+
+/-! Stores: other widths, another order, a zero fill first. -/
+def same_stores (p q : Ptr) : SolanaM Unit := do
+  let a ← loadU64 q 0
+  let b ← loadU8 q 9
+  let c ← loadU32 q 12
+  let d ← loadU32 q 16
+  storeU64 p 16 a
+  storeU32 p 28 d
+  storeU8 p 5 b
+  storeU32 p 24 c
+  log64 a 1 2 3 4
+  storeU32 p 32 c
+  storeU32 p 36 0
+def same_zeroFill (p q : Ptr) : SolanaM Unit := do
+  let a ← loadU64 q 0
+  let b ← loadU8 q 9
+  LeanSVM.CPI.zeroWords p 0 ((48 : UInt64) >>> 3)
+  storeU32 p 0 77
+  storeU8 p 4 b
+  storeU64 p 24 a
+  log64 a 1 2 3 4
+def open_overlap (p : Ptr) (a : UInt64) (b : UInt32) : SolanaM Unit := do
+  storeU64 p 8 a
+  storeU32 p 12 b
+def open_neighbour (p : Ptr) (b : UInt8) : SolanaM Unit := storeU8 p 4 b
+def open_shortFill (p : Ptr) (a : UInt64) : SolanaM Unit := do
+  LeanSVM.CPI.zeroWords p 0 2
+  storeU64 p 0 a
+def open_otherAccount (p q : Ptr) (a b : UInt64) : SolanaM Unit := do
+  storeU64 p 8 a
+  storeU64 q 8 b
+def open_readBetween (p q : Ptr) (a : UInt64) : SolanaM Unit := do
+  storeU64 p 8 a
+  let b ← loadU64 q 0
+  storeU64 p 16 b
+
+/-! A value named inside a query. -/
+def same_queryValue (p : Ptr) (ix : LeanSVM.ByteSlice) : SolanaM Unit := do
+  let a ← loadU64 ix.ptr 8
+  SolanaM.require (a * 2 > 4 && a * 2 <= ix.len) 7
+  storeU64 p 16 a
 end Percolator.Tiny
