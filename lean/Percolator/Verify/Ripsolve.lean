@@ -129,11 +129,16 @@ theorem share_loss {a b d p x : Nat} (h : a * b = p) (k : p / d = x) : a ≤ d �
 -- larger factors give a larger product; a product with a quotient
 theorem mul_mono {a b c d x y : Nat} (h : a * b = x) (k : c * d = y) : a ≤ c ∧ b ≤ d → x ≤ y := fun ⟨p, q⟩ => h ▸ k ▸ Nat.mul_le_mul p q
 theorem mul_mono' {a b c d x y : Nat} (h : a * b = x) (k : c * d = y) : a ≤ d ∧ b ≤ c → x ≤ y := mul_mono h (Nat.mul_comm d c ▸ k)
-theorem mul_quot {a b n d m q : Nat} (h : a * b = m) (k : n / d = q) : b = d → (a ≤ q → m ≤ n) ∧ (d ≠ 0 ∧ m ≤ n → a ≤ q) := by
+theorem mul_quot {a b n d m q : Nat} (h : a * b = m) (k : n / d = q) : b = d →
+    (a ≤ q → m ≤ n) ∧ (d ≠ 0 ∧ m ≤ n → a ≤ q) ∧ (n ≤ m → q ≤ a) ∧ (n < m → q < a) := by
   rintro rfl; subst h k
-  exact ⟨fun l => Nat.le_trans (Nat.mul_le_mul_right b l) (Nat.div_mul_le_self n b), fun ⟨p, l⟩ => (Nat.le_div_iff_mul_le (Nat.pos_of_ne_zero p)).mpr l⟩
-theorem mul_quot' {a b n d m q : Nat} (h : a * b = m) (k : n / d = q) : a = d → (b ≤ q → m ≤ n) ∧ (d ≠ 0 ∧ m ≤ n → b ≤ q) := mul_quot (Nat.mul_comm b a ▸ h) k
+  exact ⟨fun l => Nat.le_trans (Nat.mul_le_mul_right b l) (Nat.div_mul_le_self n b), fun ⟨p, l⟩ => (Nat.le_div_iff_mul_le (Nat.pos_of_ne_zero p)).mpr l,
+    fun l => Nat.div_le_of_le_mul (Nat.mul_comm a b ▸ l), fun l => Nat.div_lt_of_lt_mul (Nat.mul_comm a b ▸ l)⟩
+theorem mul_quot' {a b n d m q : Nat} (h : a * b = m) (k : n / d = q) : a = d →
+    (b ≤ q → m ≤ n) ∧ (d ≠ 0 ∧ m ≤ n → b ≤ q) ∧ (n ≤ m → q ≤ b) ∧ (n < m → q < b) := mul_quot (Nat.mul_comm b a ▸ h) k
 theorem swap {a b x : Nat} (h : a * b = x) : b * a = x := Nat.mul_comm a b ▸ h
+theorem quot_sum {n d e q x u v : Nat} (h : n / (d + e) = q) (hu : x * d = u) (hv : x * e = v) : x ≤ q → u + v ≤ n := fun l => by
+  subst hu hv h; rw [← Nat.mul_add]; exact Nat.le_trans (Nat.mul_le_mul_right _ l) (Nat.div_mul_le_self ..)
 theorem share_ratio {a x s b y t m n q r u v : Nat} (hm : a * x = m) (hq : m / s = q) (hn : b * y = n) (hr : n / t = r) (hu : x * t = u) (hv : y * s = v) :
     a = b ∧ t ≠ 0 ∧ u ≤ v → q ≤ r := by
   rintro ⟨rfl, ht, l⟩; subst hm hq hn hr hu hv
@@ -382,6 +387,18 @@ elab "nat_choices" : tactic => do
     evalTactic (← `(tactic| try to_nat at $i:ident))
 /-- One spelling for a truth value, so that equal arguments of a closed function look equal. -/
 macro "one_spelling" : tactic => `(tactic| try simp only [u64_beq, u8_beq, bne, Bool.decide_and, Bool.decide_or, decide_not, Bool.decide_eq_true, ge_iff_le, gt_iff_lt])
+theorem wrap_sub (a b : UInt64) (h : b.toNat ≤ a.toNat) : (a.toNat + (18446744073709551616 - b.toNat)) % 18446744073709551616 = a.toNat - b.toNat := by
+  have := a.toNat_lt; omega
+/-- Drop the wrap-around where a fact excludes it, and put the value of a result into the goal. -/
+elab "unwrap_facts" : tactic => do
+  let hs ← withMainContext do return (← getLCtx).foldl (init := #[]) fun a d => let s := d.userName.toString; if !d.isImplementationDetail && (s.startsWith "g" || s.startsWith "dx") then a.push (mkIdent d.userName) else a
+  for h in hs do evalTactic (← `(tactic| try simp (disch := first | assumption | omega) only [wrap_sub, Nat.mod_eq_of_lt] at $h:ident))
+  evalTactic (← `(tactic| try simp (disch := first | assumption | omega) only [wrap_sub, Nat.mod_eq_of_lt]))
+  for h in ← factNames do
+    let value ← withMainContext do
+      let some (_, a, r) := (← instantiateMVars (← (← getFVarId h).getType)).eq? | return false
+      return r.isAppOfArity ``UInt64.toNat 1 && r.appArg!.isFVar && !a.isFVar && !a.containsFVar r.appArg!.fvarId!
+    if value then evalTactic (← `(tactic| try simp only [← $h:ident]))
 macro "flatten_start " l:tactic : tactic => `(tactic| (
   try dsimp only
   intros
@@ -405,9 +422,10 @@ macro "flatten_with " l:tactic : tactic => `(tactic| (
 /-- The same, with products of sums and differences multiplied out. -/
 macro "expand_with " l:tactic : tactic => `(tactic| (
   flatten_start $l
+  split_facts
+  unwrap_facts
   try simp only [Nat.add_mul, Nat.mul_add, Nat.sub_mul, Nat.mul_sub, Nat.one_mul, Nat.mul_one] at *
-  name_steps
-  split_facts))
+  name_steps))
 macro "flatten" : tactic => `(tactic| flatten_with name_leaves)
 macro "expand" : tactic => `(tactic| expand_with name_leaves)
 

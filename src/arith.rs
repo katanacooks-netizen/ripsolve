@@ -279,7 +279,7 @@ impl<'a> Prover<'a> {
                     self.add(format!("q_{n}_{m}"), format!("(=> (and (<= {a} {d}) (<= {b} {c})) (<= |{n}| |{m}|))"), Some(format!("Ripsolve.Flat.mul_mono' d{n} d{m}")), String::new());
                 } else if t.op == "/" {
                     for (k, l, x, y) in [("r", "", &a, &b), ("o", "'", &b, &a)] {
-                        self.add(format!("{k}_{n}_{m}"), format!("(=> (= {y} {d}) (and (=> (<= {x} |{m}|) (<= |{n}| {c})) (=> (and (not (= {d} 0)) (<= |{n}| {c})) (<= {x} |{m}|))))"),
+                        self.add(format!("{k}_{n}_{m}"), format!("(=> (= {y} {d}) (and (=> (<= {x} |{m}|) (<= |{n}| {c})) (=> (and (not (= {d} 0)) (<= |{n}| {c})) (<= {x} |{m}|)) (=> (<= {c} |{n}|) (<= |{m}| {x})) (=> (< {c} |{n}|) (< |{m}| {x}))))"),
                             Some(format!("Ripsolve.Flat.mul_quot{l} d{n} d{m}")), String::new());
                     }
                 }
@@ -287,6 +287,13 @@ impl<'a> Prover<'a> {
         }
         // two shares of the same amount: the one with the larger ratio is larger. The ratios are compared by products that the statement has.
         let prod = |a: &V, b: &V| st.iter().filter(|t| t.op == "*").find_map(|t| if t.a == *a && t.b == *b { Some((t.name.clone(), format!("d{}", t.name))) } else if t.a == *b && t.b == *a { Some((t.name.clone(), format!("(Ripsolve.Flat.swap d{})", t.name))) } else { None });
+        // a quotient by a sum, multiplied out
+        for q in st.iter().filter(|q| q.op == "/" && op(&q.b) == "+") {
+            let with = |d: &V| -> Vec<(V, String, String)> { st.iter().filter(|t| t.op == "*").flat_map(|t| [(&t.a, &t.b, format!("d{}", t.name)), (&t.b, &t.a, format!("(Ripsolve.Flat.swap d{})", t.name))].into_iter().filter(|x| x.1 == d).map(|x| (x.0.clone(), t.name.clone(), x.2)).collect::<Vec<_>>()).collect() };
+            for (x, u, du) in with(&q.b[1]) { for (y, v, dv) in with(&q.b[2]) { if x == y {
+                self.add(format!("p_{}_{u}_{v}", q.name), format!("(=> (<= {} |{}|) (<= (+ |{u}| |{v}|) {}))", smt(&x), q.name, smt(&q.a)), Some(format!("Ripsolve.Flat.quot_sum d{} {du} {dv}", q.name)), String::new());
+            } } }
+        }
         let share: Vec<(&Step, &Step)> = st.iter().filter(|q| q.op == "/").filter_map(|q| Some((q, st.iter().find(|t| t.op == "*" && atom(&q.a) == Some(&t.name))?))).collect();
         for (q, m) in &share { for (r, n) in &share { if q.name != r.name {
             for (i, (a, x)) in [(&m.a, &m.b), (&m.b, &m.a)].into_iter().enumerate() { for (j, (b, y)) in [(&n.a, &n.b), (&n.b, &n.a)].into_iter().enumerate() {
