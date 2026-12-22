@@ -203,12 +203,23 @@ simproc_decl maskMod (HAnd.hAnd (α := Nat) (β := Nat) _ _) := fun e => do
   let r ← mkAppM ``HMod.hMod #[x, mkNatLit (2 ^ k)]
   return .visit { expr := r, proof? := some (← mkExpectedTypeHint p (← mkEq e r)) }
 
+theorem add_const_left (l x k : Nat) : l + x + k = x + (l + k) := by omega
+/-- `x + 88 + 10485760` is `x + 10485848`: from two constants in one sum `grind` can make a proof that the kernel counts down. -/
+simproc_decl addConst (HAdd.hAdd (α := Nat) (β := Nat) _ _) := fun e => do
+  let #[_, _, _, _, a, n] := e.getAppArgs | return .continue
+  let (``HAdd.hAdd, #[_, _, _, _, x, m]) := a.getAppFnArgs | return .continue
+  let some k := n.nat? | return .continue
+  let f := e.appFn!.appFn!
+  let (r, p) ← if let some l := m.nat? then pure (mkApp2 f x (mkNatLit (l + k)), ← mkAppM ``Nat.add_assoc #[x, m, n])
+    else if let some l := x.nat? then pure (mkApp2 f m (mkNatLit (l + k)), ← mkAppM ``add_const_left #[x, m, n]) else return .continue
+  return .visit { expr := r, proof? := some (← mkExpectedTypeHint p (← mkEq e r)) }
+
 macro "to_props" loc:(Parser.Tactic.location)? : tactic => `(tactic|
   simp only [apply_ite Prod.fst, apply_ite Prod.snd, Prod.mk.injEq, beq_iff_eq, bne_iff_ne, decide_eq_true_eq, decide_eq_false_iff_not, Bool.and_eq_true, Bool.or_eq_true,
     Bool.and_eq_false_iff, Bool.or_eq_false_iff, beq_eq_false_iff_ne, bne_eq_false_iff_eq, Bool.not_eq_true', Bool.not_eq_false', gt_iff_lt, ge_iff_le, implies_true, and_true, true_and, ne_eq,
     Bool.false_eq_true, Bool.true_eq_false, eq_self_iff_true, ite_true, ite_false, Bool.true_eq, Bool.false_eq] $(loc)?)
 macro "to_nat" loc:(Parser.Tactic.location)? : tactic => `(tactic|
-  simp only [closed64, closed8, maskMod, u64_eq, u8_eq, UInt64.le_iff_toNat_le, UInt64.lt_iff_toNat_lt, UInt8.le_iff_toNat_le, UInt8.lt_iff_toNat_lt, u64_add, u64_sub, u64_mul, u64_ofNat, u64_ite, u8_ite,
+  simp only [closed64, closed8, maskMod, addConst, u64_eq, u8_eq, UInt64.le_iff_toNat_le, UInt64.lt_iff_toNat_lt, UInt8.le_iff_toNat_le, UInt8.lt_iff_toNat_lt, u64_add, u64_sub, u64_mul, u64_ofNat, u64_ite, u8_ite,
     UInt64.toNat_div, UInt64.toNat_mod, UInt64.toNat_shiftRight, UInt64.toNat_and, UInt8.toNat_toUInt64, Nat.shiftRight_eq_div_pow, Nat.reducePow, Nat.reduceMod, Nat.reduceMul, Nat.reduceAdd, Nat.reduceSub, Nat.reduceDiv, Nat.reduceEqDiff, Nat.reduceLT, Nat.reduceLeDiff,
     ite_eq, ite_true_iff, ite_false_iff, ite_and, imp_and, and_assoc, beq_iff_eq, bne_iff_ne, decide_eq_true_eq, decide_eq_false_iff_not, Bool.and_eq_true, Bool.or_eq_true, Bool.and_eq_false_iff, Bool.or_eq_false_iff,
     beq_eq_false_iff_ne, bne_eq_false_iff_eq, Bool.not_eq_true', Bool.not_eq_false', ne_eq, not_true_eq_false, not_false_eq_true, true_and, and_true, implies_true, false_and, and_false, false_implies, true_implies, gt_iff_lt, ge_iff_le, Bool.false_eq_true, Bool.true_eq_false, Nat.zero_mul, Nat.mul_zero, Nat.zero_div, Nat.zero_add, Nat.add_zero] $(loc)?)
@@ -258,14 +269,14 @@ partial def leaf (seen : IO.Ref ExprSet) (e : Expr) : MetaM (Option Expr) := do
   | .letE _ t v b _ => match ← two t v with | some r => pure (some r) | none => leaf seen b
   | _ => pure none
 /-- Name terms of the goal (and of the hypotheses `hs`) until there are none. -/
-partial def nameAll (pre : String) (eqs : Bool) (find : IO.Ref ExprSet → Expr → MetaM (Option Expr)) (useHyps : Bool) (tell : Bool := false) (i : Nat := 1) : TacticM Unit := do
+partial def nameAll (pre : String) (eqs : Bool) (find : IO.Ref ExprSet → Expr → MetaM (Option Expr)) (useHyps : Bool) (tell : Bool := false) (i : Nat := 1) (later : ExprSet := {}) : TacticM Unit := do
   let g ← getMainGoal
   let hyps : Array FVarId ← g.withContext do
     if useHyps then return (← getLCtx).foldl (init := #[]) fun a d => if d.isImplementationDetail then a else a.push d.fvarId
     return #[]
   let hyps ← g.withContext <| hyps.filterM fun h => do isProp (← h.getType)
   let r ← g.withContext do
-    let seen ← IO.mkRef {}
+    let seen ← IO.mkRef later
     for h in hyps do
       let t ← instantiateMVars (← h.getType)
       -- a step's own equation keeps its left side
@@ -274,10 +285,11 @@ partial def nameAll (pre : String) (eqs : Bool) (find : IO.Ref ExprSet → Expr 
       if let some e ← find seen t then return some e
     find seen (← instantiateMVars (← g.getType))
   let some t := r | return
-  if tell then g.withContext do logInfo m!"LEAF {pre}{i} {Json.compress (toJson (toString (← ppExpr t)))}"
   let arg : GeneralizeArg := { expr := t, xName? := some (.mkSimple s!"{pre}{i}"), hName? := if eqs then some (.mkSimple s!"d{pre}{i}") else none }
   let hyps ← g.withContext <| hyps.filterM fun h => return !(← h.getUserName).toString.startsWith ("d" ++ pre)
-  let (_, _, g') ← g.withContext <| g.generalizeHyp #[arg] hyps
+  -- the type of another value may depend on this one: that one first
+  let some (_, _, g') ← g.withContext <| observing? (g.generalizeHyp #[arg] hyps) | nameAll pre eqs find useHyps tell i (later.insert t)
+  if tell then g.withContext do logInfo m!"LEAF {pre}{i} {Json.compress (toJson (toString (← ppExpr t)))}"
   replaceMainGoal [g']
   nameAll pre eqs find useHyps tell (i + 1)
 
@@ -375,10 +387,102 @@ elab "name_results" : tactic => do
     let some (x, ns) := found | break
     let gs ← (← getMainGoal).cases x #[{ varNames := ns.toList }]
     replaceMainGoal (gs.map (·.mvarId)).toList
-/-- Facts go into the statement, so that everything below sees them. -/
-elab "revert_facts" : tactic => withMainContext do
-  let hs ← (← getLCtx).foldlM (init := #[]) fun a d => do if d.isImplementationDetail || !(← isProp d.type) then return a else return a.push d.fvarId
-  let (_, g) ← (← getMainGoal).revert hs
+/-- Whether a fact speaks about numbers only, as far as this file can read it. -/
+partial def numeric (e : Expr) : MetaM Bool := do
+  let e := e.consumeMData
+  let value (t : Expr) : MetaM Bool := return match (← whnfR t).getAppFn with | .const n _ => values.contains n || n == ``Int | _ => false
+  -- a comparison of something else inside a truth value
+  let others (e : Expr) : MetaM Bool := do
+    let r ← IO.mkRef false
+    forEachExpr e fun x => do if x.isAppOfArity ``BEq.beq 4 || x.isAppOfArity ``Eq 3 then if !(← value x.getAppArgs[0]!) then r.set true
+    r.get
+  match e.getAppFnArgs with
+  | (``And, #[a, b]) | (``Or, #[a, b]) | (``Iff, #[a, b]) => return (← numeric a) && (← numeric b)
+  | (``Not, #[a]) => numeric a
+  | (``True, _) | (``False, _) => return true
+  | (``Eq, #[t, a, _]) => return (← value t) && !(← others e) || a.isAppOf `LeanSVM.Verify.Query.Scalar.eval
+  | (``Ne, #[t, _, _]) | (``LE.le, #[t, _, _, _]) | (``LT.lt, #[t, _, _, _]) | (``GE.ge, #[t, _, _, _]) | (``GT.gt, #[t, _, _, _]) => value t
+  | _ =>
+    if let .forallE _ a b _ := e then return !b.hasLooseBVars && (← isProp a) && (← numeric a) && (← numeric b)
+    let .const n _ := e.getAppFn | return false
+    if !(← ours {} n) then return false
+    let some e' ← unfoldDefinition? e | return false
+    numeric e'.headBeta
+/-- The facts in reach that are about something else. -/
+def otherFacts : TacticM (Array FVarId) := withMainContext do
+  (← getLCtx).foldlM (init := #[]) fun a d => do
+    if d.isImplementationDetail || !(← isProp d.type) || (← numeric (← instantiateMVars d.type)) then return a else return a.push d.fvarId
+/-- Set aside every fact that is not about numbers. -/
+elab "only_numbers" : tactic => do
+  for h in (← otherFacts).reverse do
+    let g ← getMainGoal
+    if let some g ← g.withContext <| observing? (g.clear h) then replaceMainGoal [g]
+/-- Every proof inside a type becomes a fact `kept_p..`: what is found below must not depend on how another place was proved. -/
+elab "name_proofs" : tactic => do
+  let mut n := 1
+  repeat
+    let g ← getMainGoal
+    let found ← g.withContext do
+      let lctx ← getLCtx
+      let r ← IO.mkRef (none : Option Expr)
+      let look (t : Expr) : MetaM Unit := do
+        discard <| Meta.transform (← instantiateMVars t) (pre := fun e => do
+          if (← r.get).isSome then return .done e
+          if (e.isApp || e.isLambda || e.isConst) && !e.hasExprMVar && !e.hasLooseBVars && !e.hasAnyFVar (!lctx.contains ·) then
+            if ← isProof e then r.set (some e); return .done e
+          return .continue)
+      for d in lctx do if !d.isImplementationDetail && (← r.get).isNone then look d.type
+      if (← r.get).isNone then look (← g.getType)
+      r.get
+    let some p := found | break
+    let next ← g.withContext do
+      let ty ← instantiateMVars (← inferType p)
+      -- the same claim elsewhere, proved in any way, is the same fact
+      let (h, g) ← (← g.assert (.mkSimple s!"kept_p{n}") ty p).intro1P
+      g.withContext do
+        let swap (t : Expr) : MetaM Expr := do Meta.transform (← instantiateMVars t) (pre := fun e => do
+          if (e.isApp || e.isLambda || e.isConst) && !e.hasExprMVar && !e.hasLooseBVars then if ← isProof e then if (← instantiateMVars (← inferType e)) == ty then return .done (.fvar h)
+          return .continue)
+        let mut g := g
+        let mut later := #[]
+        for d in ← getLCtx do if !d.isImplementationDetail && d.fvarId != h then
+          let t ← instantiateMVars d.type
+          let t' ← swap t
+          if t' != t then later := later.push (d, t')
+        -- a copy with the new type, after the new fact; the old one goes if nothing needs it
+        for (d, t') in later do if ← isProp d.type then
+          let (_, g') ← (← g.assert d.userName t' (.fvar d.fvarId)).intro1P
+          g ← g'.withContext <| g'.tryClear d.fvarId
+        let t ← g.withContext do instantiateMVars (← g.getType)
+        let t' ← g.withContext <| swap t
+        if t' != t then g ← g.withContext <| g.replaceTargetDefEq t'
+        return g
+    replaceMainGoal [next]
+    n := n + 1
+    if n > 40 then break
+/-- Facts go into the statement in their order, so that everything below sees them. One that a value or a type is built from also stays, as `kept_..`. -/
+elab "revert_facts" : tactic => do
+  let g ← getMainGoal
+  let g ← g.withContext do
+    let mut hs := #[]
+    let mut ts := #[← instantiateMVars (← g.getType)]
+    for d in ← getLCtx do if !d.isImplementationDetail then ts := ts.push (← instantiateMVars d.type)
+    let mut all := #[]
+    for d in ← getLCtx do if !d.isImplementationDetail && (← isProp d.type) then
+      all := all.push d.fvarId
+      -- built into something else and not about numbers: it stays only
+      if d.userName.toString.startsWith "kept_" || ts.any (·.containsFVar d.fvarId) && !(← numeric (← instantiateMVars d.type)) then continue
+      hs := hs.push d.fvarId
+    let t ← hs.foldrM (init := ts[0]!) fun h t => return .forallE `h (← instantiateMVars (← h.getType)) t .default
+    let new ← mkFreshExprSyntheticOpaqueMVar t (← g.getTag)
+    g.assign (mkAppN new (hs.map .fvar))
+    let mut g := new.mvarId!
+    for h in all.reverse do
+      g ← g.withContext <| g.tryClear h
+      if (← g.getDecl).lctx.contains h then
+        let n := (← g.withContext h.getUserName).eraseMacroScopes.toString
+        if !n.startsWith "kept_" then g ← g.rename h (.mkSimple s!"kept_{n}")
+    return g
   replaceMainGoal [g]
 /-- Open the computations, then the statement. A function that a computation calls stays closed everywhere. -/
 elab "open_program" : tactic => withMainContext do
@@ -446,11 +550,53 @@ elab "nat_choices" : tactic => do
 macro "one_spelling" : tactic => `(tactic| try simp only [u64_beq, u8_beq, bne, Bool.decide_and, Bool.decide_or, decide_not, Bool.decide_eq_true, ge_iff_le, gt_iff_lt])
 theorem wrap_sub (a b : UInt64) (h : b.toNat ≤ a.toNat) : (a.toNat + (18446744073709551616 - b.toNat)) % 18446744073709551616 = a.toNat - b.toNat := by
   have := a.toNat_lt; omega
+/-- `e % 2^64 = e`, or `= a - b` for a difference, if the facts give it: first without splitting any fact into cases, then with a small budget. -/
+def noWrap (e : Expr) : TacticM (Option Expr) := withMainContext do
+  let n := e.appFn!.appArg!
+  let by_ (p : Expr) : TacticM (Option Expr) := do
+    let g ← mkFreshExprMVar p
+    let run (t : TacticM Syntax) : TacticM Bool := do
+      let s ← saveState
+      let done ← tryCatchRuntimeEx (withCurrHeartbeats <| withTheReader Core.Context ({ · with maxHeartbeats := 2000000 }) do
+        return (← Tactic.run g.mvarId! (do evalTactic (← t))).isEmpty) fun _ => pure false
+      unless done do s.restore
+      return done
+    if ← run `(tactic| assumption) then return some (← instantiateMVars g)
+    if ← run `(tactic| omega -splitDisjunctions) then return some (← instantiateMVars g)
+    if ← run `(tactic| omega) then return some (← instantiateMVars g)
+    return none
+  if let (``HAdd.hAdd, #[_, _, _, _, a, d]) := n.getAppFnArgs then if let (``HSub.hSub, #[_, _, _, _, _, b]) := d.getAppFnArgs then
+    if a.isAppOfArity ``UInt64.toNat 1 && b.isAppOfArity ``UInt64.toNat 1 then
+      if let some p ← by_ (← mkAppM ``LE.le #[b, a]) then return some (← mkAppM ``wrap_sub #[a.appArg!, b.appArg!, p])
+  let some p ← by_ (← mkAppM ``LT.lt #[n, e.appArg!]) | return none
+  return some (← mkAppM ``Nat.mod_eq_of_lt #[p])
 /-- Drop the wrap-around where a fact excludes it, and put the value of a result into the goal. -/
 elab "unwrap_facts" : tactic => do
-  let hs ← withMainContext do return (← getLCtx).foldl (init := #[]) fun a d => let s := d.userName.toString; if !d.isImplementationDetail && (s.startsWith "g" || s.startsWith "dx") then a.push (mkIdent d.userName) else a
-  for h in hs do evalTactic (← `(tactic| try simp (disch := first | assumption | omega) only [wrap_sub, Nat.mod_eq_of_lt] at $h:ident))
-  evalTactic (← `(tactic| try simp (disch := first | assumption | omega) only [wrap_sub, Nat.mod_eq_of_lt]))
+  let hs : Array Ident ← withMainContext do return (← getLCtx).foldl (init := #[]) fun a d => let s := d.userName.toString; if !d.isImplementationDetail && (s.startsWith "g" || s.startsWith "dx") then a.push (mkIdent d.userName) else a
+  let mut failed : ExprSet := {}
+  repeat
+    let (eqs, no) ← withMainContext do
+      let seen ← IO.mkRef ({} : ExprSet)
+      let look (t : Expr) : TacticM Unit := do Meta.forEachExpr (← instantiateMVars t) fun e => do
+        if !e.hasLooseBVars && e.isAppOfArity ``HMod.hMod 6 && e.appArg!.nat? == some (2 ^ 64) then seen.modify (·.insert e)
+      for h in hs do look (← (← getFVarId h).getType)
+      look (← getMainTarget)
+      let mut eqs := #[]
+      let mut no := failed
+      for e in (← seen.get).toList do
+        if no.contains e then continue
+        if let some p ← noWrap e then eqs := eqs.push p else no := no.insert e
+      return (eqs, no)
+    failed := no
+    if eqs.isEmpty then break
+    let mut names := #[]
+    for p in eqs do
+      let n := Name.mkSimple s!"w{names.size}"
+      let (_, g) ← (← (← getMainGoal).assert n (← (← getMainGoal).withContext (inferType p)) p).intro n
+      replaceMainGoal [g]; names := names.push (mkIdent n)
+    for h in hs do evalTactic (← `(tactic| try simp only [$[$names:ident],*] at $h:ident))
+    evalTactic (← `(tactic| try simp only [$[$names:ident],*]))
+    evalTactic (← `(tactic| clear $names*))
   for h in ← factNames do
     let value ← withMainContext do
       let some (_, a, r) := (← instantiateMVars (← (← getFVarId h).getType)).eq? | return false
@@ -540,6 +686,7 @@ macro "flatten_start " l:tactic : tactic => `(tactic| (
   intros
   name_results
   try dsimp only at *
+  name_proofs
   revert_facts
   open_program
   try dsimp only

@@ -8,7 +8,7 @@ description: Prove Lean 4 theorems in a percolator-lean checkout without writing
 You write the statement and end it with `by ripsolve`. The tool finds the proof, Lean checks it. If the statement is false, you get inputs that break it. **Never write or edit the proof yourself.**
 
     .claude/skills/ripsolve/prove.sh setup                          # once per clone: Linux with systemd, cargo, python3, elan with Lean 4.36.0
-    .claude/skills/ripsolve/prove.sh PROJECT FILE.lean [OUT.lean]   # default output: FILE.proved.lean
+    .claude/skills/ripsolve/prove.sh PROJECT FILE.lean [OUT.lean] [--partial]   # default output: FILE.proved.lean
 
 `PROJECT` is a percolator-lean checkout where the modules that `FILE` imports are already built with `lake build`. Nothing in it is changed. The first run against a project takes up to a minute longer. If the project's helper module is missing, the script says what to copy; if it is older, the output brings along the lemmas it lacks, in `namespace Helper`.
 
@@ -34,15 +34,19 @@ end Percolator.Verify.ClaimHaircut
 
 ## Read the answer
 
-One answer per theorem. The output file is written only if all of them are `ok` (exit code 0).
+One answer per theorem. Without `--partial` the output file is written only if all of them are `ok` (exit code 0).
 
 | Answer | What to do |
 |---|---|
 | `ok NAME` | Done: Lean accepted it with the three standard axioms, and percolator-lean's hygiene audit passes. Do not compile, read or edit the output again. |
 | `false NAME: PART at x = …` | Check the inputs against the code. Either the statement lacks a condition that the program really enforces, or you found a bug. **Report a bug; do not hide it behind a new hypothesis.** |
 | `gap NAME: PART` | Neither proved nor refuted. Read `GAPS.md` next to this file. |
-| `invalid statement …` | Fix the type or name error on that line. |
-| `… UNSUPPORTED …` | Nothing was judged. Restate it as arithmetic or move it to another file. |
+| `invalid …` | Fix the type or name error on that line. |
+| `UNSUPPORTED …` | This one was not judged. Restate it as arithmetic or move it to another file. |
+
+**Part of a proof:** `by ripsolve` also works inside a proof that you write, on any side condition about numbers (`by omega` territory and above): `have h : … := by ripsolve`, `foo (by ripsolve)`, `· by ripsolve`. The answer names the place, `ok NAME:LINE`. It uses the facts in reach that are about numbers; a `gap` lists those it set aside.
+
+**Some of the file is not ready:** with `--partial` every theorem and place that is proved is written into OUT, and the rest stays as it was (`sorry`, `by ripsolve`). Exit code 3 means that something is still open, 0 that all is proved. A theorem that rests on a `sorry` is never `ok`.
 
 ## Write statements that are worth proving
 

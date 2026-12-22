@@ -445,7 +445,7 @@ impl<'a> Prover<'a> {
     }
 }
 
-enum Verdict { Script(String), False(String), Gap(String) }
+pub enum Verdict { Script(String), False(String), Gap(String) }
 /// Statements that hold on every sample and would close the goal, at most three.
 // ------------------------------------------------------------------ products of inequalities
 type Poly = BTreeMap<Vec<String>, u128>;
@@ -747,7 +747,7 @@ fn overlap<'a>(mut leaves: impl Iterator<Item = &'a String> + Clone) -> bool {
     leaves.any(|l| l.contains(".write") || l.contains("mem :="))
         || reads.iter().enumerate().any(|(i, a)| reads[..i].iter().any(|b| a.0 == b.0 && (a.1 != b.1 || (a.2 < b.2 + b.3 && b.2 < a.2 + a.3))))
 }
-fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, open: &str, deep: bool, workers: usize) -> Res<Verdict> {
+pub fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, open: &str, deep: bool, workers: usize) -> Res<Verdict> {
     Ok(match solve_free(j, z3, names, cache, open, deep, workers)? {
         Verdict::False(s) if names.values().any(|l| tied(l)) => Verdict::Gap(format!("{s}\n  not decided: the tool knows nothing about how sums over one list are related, and no list may have these. If it is true, add the relation that is missing as a hypothesis or prove it first by induction.")),
         Verdict::False(s) if overlap(names.values()) => Verdict::Gap(format!("{s}\n  not decided: these memory reads may be of the same bytes, and the tool does not relate them. If it is true, add the relation between them as a hypothesis.")),
@@ -761,15 +761,21 @@ fn solve_free(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, ope
     let mut g = Goal::read(j)?;
     g.names.leaf = names.clone();
     let g = &g;
+    let clock = std::time::Instant::now();
+    let part = |what: &str| if std::env::var("RIPSOLVE_TIMES").is_ok_and(|v| v == "2") { eprintln!("       {:6.1}s {what}", clock.elapsed().as_secs_f64()) };
     let runs = g.samples(3000);
     let runs = if g.given.is_empty() { runs } else { g.guided(&runs, &g.given, 9000) };
+    part("samples");
     let sides: Vec<(&[V], &[V], &str)> = if g.iff { vec![(&g.left, &g.right, "→"), (&g.right, &g.left, "←")] } else { vec![(&g.left, &g.right, "")] };
     let say = |arrow: &str, hy: &[V], c: &V, m: &Env| format!("{arrow} {}\n  at {}", g.names.show(c), g.say(&g.shrink(m, &[&g.given[..], hy].concat(), c)));
     let goods: Vec<Vec<Env>> = std::thread::scope(|sc| { let (g, runs) = (&g, &runs); let t: Vec<_> = sides.iter().map(|s| sc.spawn(move || if s.0.is_empty() { runs.to_vec() } else { g.guided(runs, &[&g.given[..], s.0].concat(), 9000) })).collect(); t.into_iter().map(|t| t.join().unwrap()).collect() });
     for ((hy, go, arrow), good) in sides.iter().zip(&goods) { for c in go.iter() { if let Some(m) = good.iter().find(|m| val(c, m) == Some(0)) { return Ok(Verdict::False(say(arrow, hy, c, m))); } } }
+    part("samples for each side");
     let mut p = Prover::new(&g, z3, &runs);
+    part("facts");
     let mut lemmas = vec![];
     p.sweep(&runs, &mut lemmas);
+    part("equal names");
     // the conjuncts do not depend on each other: four solvers share them
     let jobs: Vec<(usize, usize)> = sides.iter().enumerate().flat_map(|(s, x)| (0..x.1.len()).map(move |i| (s, i))).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -782,7 +788,9 @@ fn solve_free(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, ope
                 let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(&(s, i)) = jobs.get(k) else { break };
                 let (hy, go, arrow) = &sides[s];
-                let r = match p.core(&hl[s], &smt(&go[i])) {
+                let r = p.core(&hl[s], &smt(&go[i]));
+                part(&format!("core {k}: {}", r.is_some()));
+                let r = match r {
                     Some(c) => Ok(format!("· keep {}; closer", p.names(&c, "h"))),
                     None => match p.refute(z3, &[&g.given[..], hy].concat(), &go[i]) {
                         Ok(m) => Err(Verdict::False(say(arrow, hy, &go[i], &m))),
@@ -794,6 +802,7 @@ fn solve_free(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, ope
         }) }).collect();
         ts.into_iter().map(|t| t.join().expect("worker")).collect()
     });
+    part("conjuncts");
     let mut lines = vec![String::new(); jobs.len()];
     let mut gap = None;
     for (out, used) in done { p.used.extend(used); for (k, r) in out { match r { Ok(l) => lines[k] = l, Err(v @ Verdict::False(_)) => return Ok(v), Err(v) => gap = Some(v) } } }
@@ -817,18 +826,18 @@ fn solve_free(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, ope
     Ok(Verdict::Script(o))
 }
 
-type Dump = (V, HashMap<String, String>);
+pub type Dump = (V, HashMap<String, String>);
 /// The helper and the printer of this clone, read once per run: a pull needs no rebuild for them, and what depends on them is not reused.
-fn lean_side(root: &str) -> &'static (String, String) {
+pub fn lean_side(root: &str) -> &'static (String, String) {
     static T: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
     T.get_or_init(|| { let read = |f: &str| std::fs::read_to_string(format!("{root}/lean/{f}")).unwrap_or_else(|e| panic!("lean/{f}: {e}")); (read("Percolator/Verify/Ripsolve.lean"), read("RipsolveDump.lean")) })
 }
-fn script_file(cache: &str, open: &str, j: &V) -> String { format!("{cache}/{:016x}", hash(&(open, j.to_string(), include_str!("arith.rs"), lean_side("")))) }
+pub fn script_file(cache: &str, open: &str, j: &V) -> String { format!("{cache}/{:016x}", hash(&(open, j.to_string(), include_str!("arith.rs"), lean_side("")))) }
 /// Other runs read the caches: a file appears whole or not at all.
-fn keep_whole(file: &str, text: &str) { let part = format!("{file}.{}", std::process::id()); let _ = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, file)); }
-fn hash(x: &impl std::hash::Hash) -> u64 { use std::hash::Hasher; let mut h = std::collections::hash_map::DefaultHasher::new(); x.hash(&mut h); h.finish() }
+pub fn keep_whole(file: &str, text: &str) { let part = format!("{file}.{}", std::process::id()); let _ = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, file)); }
+pub fn hash(x: &impl std::hash::Hash) -> u64 { use std::hash::Hasher; let mut h = std::collections::hash_map::DefaultHasher::new(); x.hash(&mut h); h.finish() }
 /// Changes when any compiled module that Lean can import here changes.
-fn modules_key(root: &str) -> u64 {
+pub fn modules_key(root: &str) -> u64 {
     fn walk(d: &std::path::Path, out: &mut Vec<(String, u64, u128)>) {
         for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
             let p = e.path();
@@ -842,9 +851,9 @@ fn modules_key(root: &str) -> u64 {
     hash(&all)
 }
 /// `f(i, threads it may use)` for all i below n, four at a time, results in order, each with its seconds.
-fn side_by_side(n: usize, f: impl Fn(usize, usize) -> Res<Verdict> + Sync) -> Res<Vec<(Verdict, f64)>> {
+pub fn side_by_side<T: Send>(n: usize, f: impl Fn(usize, usize) -> Res<T> + Sync) -> Res<Vec<(T, f64)>> {
     let (outer, next) = (n.clamp(1, 4), std::sync::atomic::AtomicUsize::new(0));
-    let mut out: Vec<(usize, Res<(Verdict, f64)>)> = std::thread::scope(|s| {
+    let mut out: Vec<(usize, Res<(T, f64)>)> = std::thread::scope(|s| {
         let t: Vec<_> = (0..outer).map(|_| s.spawn(|| { let mut out = vec![]; loop {
             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if i >= n { return out; }
@@ -857,9 +866,9 @@ fn side_by_side(n: usize, f: impl Fn(usize, usize) -> Res<Verdict> + Sync) -> Re
     out.into_iter().map(|x| x.1).collect()
 }
 /// Scratch files of one run. `RIPSOLVE_DUMP_DIR` is a directory with `RipsolveDump.olean`, shared and only read here.
-struct Scratch(std::path::PathBuf);
+pub struct Scratch(pub std::path::PathBuf);
 impl Scratch {
-    fn new(root: &str) -> Res<Scratch> {
+    pub fn new(root: &str) -> Res<Scratch> {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let dir = std::path::PathBuf::from(format!("{root}/.state/run/{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -867,151 +876,12 @@ impl Scratch {
     }
 }
 impl Drop for Scratch { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
-fn lean_run(root: &str, file: &str, theirs: bool) -> Res<String> {
+pub fn lean_run(root: &str, file: &str, theirs: bool) -> Res<String> {
     let dump = std::env::var("RIPSOLVE_DUMP_DIR").unwrap_or_else(|_| format!("{root}/.state/gen"));
     let r = std::process::Command::new("sh").arg(format!("{root}/lean/gen.sh")).arg(file).env("LIB", if theirs { std::env::var("THEIRS") } else { std::env::var("LIB") }.unwrap_or_else(|_| format!("{root}/.state/lib"))).env("GEN", dump).env("LEAN_J", std::env::var("LEAN_J").unwrap_or_else(|_| "4".into())).env("N", "1000000").env("W", "100000000").output().map_err(|e| e.to_string())?;
+    if let Ok(d) = std::env::var("RIPSOLVE_KEEP") { let _ = std::fs::copy(file, format!("{d}/last.lean")); let _ = std::fs::write(format!("{d}/last.txt"), &r.stdout); }
     Ok(String::from_utf8_lossy(&r.stdout).into_owned())
 }
-/// Replace every `by ripsolve` in `target`, let Lean check the result, and say one thing per theorem. True if all are proved.
-pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
-    lean_side(root);
-    let src = std::fs::read_to_string(target).map_err(|e| e.to_string())?;
-    // Lean's work limit is per theorem; a script has many small steps
-    let at = src.match_indices('\n').map(|(i, _)| i + 1).take_while(|i| src[*i..].starts_with("import ")).last().unwrap_or(0);
-    let at = at + src[at..].find('\n').ok_or("empty file")? + 1;
-    let src = format!("{}set_option maxHeartbeats 4000000\nset_option autoImplicit false\n{}", &src[..at], &src[at..]);
-    let mark = "by ripsolve";
-    let scratch = Scratch::new(root)?;
-    let dir = scratch.0.display();
-    let cache = format!("{root}/.state/scripts");
-    let _ = std::fs::create_dir_all(&cache);
-    let stem = std::path::Path::new(target).file_stem().unwrap().to_str().unwrap().to_string();
-    let probe = format!("{dir}/{stem}.probe.lean");
-    let t = std::time::Instant::now();
-    let times = std::env::var("RIPSOLVE_TIMES").is_ok();
-    let stage = |what: &str| if times { eprintln!("{:6.1}s {what}", t.elapsed().as_secs_f64()) };
-    let names: Vec<String> = src.match_indices(mark).map(|(i, _)| { let k = src[..i].rfind("theorem ").map_or(0, |k| k + 8); src[k..].split_whitespace().next().unwrap().into() }).collect();
-    let error = |l: &str| -> Option<(usize, String)> { let i = l.find(": error")?; let mut c = l[..i].rsplit(':'); c.next()?; Some((c.next()?.parse().ok()?, l[i + 2..].chars().take(200).collect())) };
-    let spot: Vec<usize> = src.match_indices(mark).map(|(i, _)| i).collect();
-    // what a statement may depend on: all above it but the other theorems proved here, whose names no tactic uses unless they carry an attribute
-    let plain = !src.contains("@[") && !src.contains("attribute ");
-    let above = |n: usize| -> String {
-        let (mut t, mut from) = (String::new(), 0);
-        if plain { for &e in &spot[..n] { let k = src[from..e].rfind("theorem ").map_or(e, |k| from + k); t.push_str(&src[from..k]); from = e + mark.len(); } }
-        t + &src[from..spot[n]]
-    };
-    let mut modules: Option<u64> = None;
-    // the statements `want` as named steps, or Lean's complaint; from the last time if nothing that they depend on has changed
-    let mut flat = |open: &str, want: &[usize]| -> Res<Result<Vec<Dump>, String>> {
-        let lib = *modules.get_or_insert_with(|| modules_key(root));
-        let kept: Vec<String> = want.iter().map(|n| format!("{root}/.state/dumps/{:016x}", hash(&(open, above(*n), lib, lean_side(root))))).collect();
-        let mut got: Vec<Option<Dump>> = kept.iter().map(|f| std::fs::read_to_string(f).ok().and_then(|t| serde_json::from_str(&t).ok())).collect();
-        let miss: Vec<usize> = (0..want.len()).filter(|i| got[*i].is_none()).collect();
-        if !miss.is_empty() {
-            let (mut text, mut from) = (String::new(), 0);
-            for (n, &e) in spot.iter().enumerate() {
-                text.push_str(&src[from..e]);
-                text.push_str(&if miss.iter().any(|i| want[*i] == n) { format!("by ({open}_with tell_leaves; flat_dump; sorry)") } else { "by sorry".into() });
-                from = e + mark.len();
-            }
-            text.push_str(&src[from..]);
-            std::fs::write(&probe, text.replacen("import ", "import RipsolveDump\nimport ", 1)).map_err(|e| e.to_string())?;
-            let txt = lean_run(root, &probe, false)?;
-            if let Some((l, e)) = txt.lines().find_map(error) { return Ok(Err(format!("{}, nothing judged: line {} of the file: {e}\n{}", if e.contains("recursion depth") || e.contains("heartbeats") { "UNSUPPORTED: too large for the tool" } else { "invalid statement" }, l.saturating_sub(3), txt.lines().skip_while(|l| !l.contains(": error")).skip(1).take(2).map(|l| l.chars().take(160).collect::<String>()).collect::<Vec<_>>().join("\n")))); }
-            let mut dumps: Vec<Dump> = vec![];
-            let mut from = 0;
-            for (i, _) in txt.match_indices("FLAT {") {
-                let leaves = txt[from..i].match_indices("LEAF ").filter_map(|(k, _)| { let (n, t) = txt[from + k + 5..].split_once(' ')?; Some((n.into(), serde_json::Deserializer::from_str(t).into_iter::<String>().next()?.ok()?)) }).collect();
-                dumps.push((serde_json::Deserializer::from_str(&txt[i + 5..]).into_iter::<V>().next().unwrap().map_err(|e| e.to_string())?, leaves));
-                from = i;
-            }
-            if dumps.len() != miss.len() { return Err(format!("{} theorems but {} flattened statements: {}", miss.len(), dumps.len(), txt.lines().last().unwrap_or(""))); }
-            let _ = std::fs::create_dir_all(format!("{root}/.state/dumps"));
-            for (i, d) in miss.into_iter().zip(dumps) {
-                keep_whole(&kept[i], &serde_json::to_string(&d).map_err(|e| e.to_string())?);
-                got[i] = Some(d);
-            }
-        }
-        Ok(Ok(got.into_iter().flatten().collect()))
-    };
-    let every: Vec<usize> = (0..names.len()).collect();
-    let dumps = match flat("flatten", &every)? { Ok(d) => d, Err(e) => return Ok((e, false)) };
-    stage("dump");
-    let z3 = std::env::var("Z3").unwrap_or_else(|_| format!("{root}/.venv/bin/z3"));
-    let mut found: Vec<(Verdict, f64)> = side_by_side(every.len(), |n, w| solve(&dumps[n].0, &z3, &dumps[n].1, &cache, "flatten", false, w))?;
-    stage("solve");
-    let gaps: Vec<usize> = every.iter().copied().filter(|n| matches!(found[*n].0, Verdict::Gap(_))).collect();
-    if !gaps.is_empty() {
-        // once more with the products multiplied out, at last with products of the known inequalities
-        let wide = flat("expand", &gaps)?.unwrap_or_default();
-        stage("dump with products multiplied out");
-        let more = side_by_side(gaps.len(), |i, w| {
-            let (d, leaf) = &dumps[gaps[i]];
-            if let Some((e, leaf)) = wide.get(i) { if e != d { match solve(e, &z3, leaf, &cache, "expand", false, w)? { Verdict::Gap(_) => {} v => return Ok(v) } } }
-            solve(d, &z3, leaf, &cache, "flatten", true, w)
-        })?;
-        for (n, (v, s)) in gaps.into_iter().zip(more) {
-            // next time without the first attempt
-            if let Verdict::Script(t) = &v { keep_whole(&script_file(&cache, "flatten", &dumps[n].0), t) }
-            let first = std::mem::replace(&mut found[n], (v, 0.)); found[n].1 = first.1 + s; if let Verdict::Gap(_) = found[n].0 { found[n].0 = first.0 }
-        }
-        stage("solve again");
-    }
-    let (mut o, mut rest, mut say, mut all) = (String::new(), src.as_str(), vec![], true);
-    let mut spans = vec![];
-    for ((v, ms), who) in found.into_iter().zip(&names) {
-        let i = rest.find(mark).unwrap();
-        o.push_str(&rest[..i]);
-        rest = &rest[i + mark.len()..];
-        let from = o.lines().count();
-        match v {
-            Verdict::Script(s) => { o.push_str("by\n"); o.push_str(&s); say.push(format!("ok {who} {ms:.0}s")) }
-            Verdict::False(s) => { all = false; o.push_str("by sorry"); say.push(format!("false {who}: {s}")) }
-            Verdict::Gap(s) => { all = false; o.push_str("by sorry"); say.push(format!("gap {who}: {s}")) }
-        }
-        spans.push((from, o.lines().count()));
-    }
-    o.push_str(rest);
-    // a short proof does not need the raised work limit; an unused name guard is only for judging the statement
-    let short = spans.iter().all(|s| s.1 - s.0 < 40);
-    for n in ["set_option autoImplicit false\n", "set_option maxHeartbeats 4000000\n"] { if n.contains("auto") || short { o = o.replacen(n, "", 1); for s in spans.iter_mut() { *s = (s.0 - 1, s.1 - 1) } } }
-    let o = format!("/- Generated by ripsolve (https://github.com/aeyakovenko/ripsolve); do not edit; review the statement only.\n   Regenerate: ripsolve prove {} -/\n{o}", target.rfind("targets/").map_or_else(|| target.rsplit('/').next().unwrap(), |i| &target[i..]));
-    for s in spans.iter_mut() { *s = (s.0 + 2, s.1 + 2) }
-    // lean/step.py asks for all scripts and checks the finished file itself
-    if std::env::var("RIPSOLVE_UNCHECKED").is_ok() { std::fs::write(out, o).map_err(|e| e.to_string())?; return Ok((say.join("\n"), all)); }
-    // the helper of the project, if it is another one
-    let theirs = std::env::var("RIPSOLVE_THEIRS").ok().map(std::fs::read_to_string).transpose().map_err(|e| e.to_string())?;
-    // axioms of each theorem, for the check only
-    let ns = src.lines().find_map(|l| l.strip_prefix("namespace ")).map(|n| format!("{}.", n.trim())).unwrap_or_default();
-    let done = format!("{dir}/{stem}.check.lean");
-    let others: Vec<String> = src.match_indices("\ntheorem ").map(|(i, _)| src[i + 9..].split_whitespace().next().unwrap().to_string()).filter(|n| !names.contains(n)).collect();
-    let judge = |o: &str| -> Res<String> {
-    std::fs::write(&done, format!("{}\n#eval LeanSVM.Verify.Hygiene.auditNamespaces [{}]\n{}", o.replacen("import ", "import LeanSVM.Verify.Hygiene\nimport ", 1),
-        if ns.is_empty() { names.iter().chain(&others).map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ") } else { format!("\"{ns}\"") }, names.iter().chain(&others).map(|n| format!("#print axioms {ns}{n}\n")).collect::<String>())).map_err(|e| e.to_string())?;
-    lean_run(root, &done, theirs.is_some())
-    };
-    let mut o = o;
-    if let Some(t) = &theirs {
-        match crate::carry::carry(&o, &mut spans, &lean_side(root).0, t) { Ok(n) => o = n, Err(d) => return Ok((format!("{}\nnothing written: this needs `{d}`, which the helper in PROJECT lacks; copy {root}/lean/Percolator/Verify/Ripsolve.lean there and rebuild", say.join("\n")), false)) }
-    }
-    let txt = judge(&o)?;
-    stage("Lean check");
-    let standard = |ax: &str| ax.starts_with("does not depend") || ax.starts_with("depends on axioms") && ax.split('[').nth(1).is_some_and(|l| l.trim_end_matches(']').split(", ").all(|a| ["propext", "Classical.choice", "Quot.sound"].contains(&a)));
-    let axioms = |who: &str| txt.split(&format!("'{ns}{who}' ")).nth(1).map(|a| a.split_inclusive(|c| c == ']' || c == '\'').next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or("was not accepted".into());
-    if all { for who in &others { let ax = axioms(who); if !standard(&ax) { all = false; say.push(format!("gap {who}, not written by the tool: Lean says it {ax}")) } } }
-    for (i, who) in names.iter().enumerate() {
-        if !say[i].starts_with("ok") { continue; }
-        let ax = txt.split(&format!("'{ns}{who}' ")).nth(1).map(|a| a.split_inclusive(|c| c == ']' || c == '\'').next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or("was not accepted".into());
-        let bad = txt.lines().filter_map(error).map(|e| (e.0 - 1, e.1)).find(|e| e.0 > spans[i].0.saturating_sub(1) && e.0 <= spans[i].1);
-        if let Some((l, e)) = &bad { all = false; say[i] = format!("gap {who}: z3 agrees but Lean could not replay one step: {}\n  {}", o.lines().nth(l - 1).unwrap_or("").trim(), e.lines().next().unwrap_or("")); }
-        else if !(ax.starts_with("does not depend") || ax.starts_with("depends on axioms") && ax.split('[').nth(1).is_some_and(|l| l.trim_end_matches(']').split(", ").all(|a| ["propext", "Classical.choice", "Quot.sound"].contains(&a)))) { all = false; say[i] = match txt.lines().find_map(error) { Some((l, e)) if ax == "was not accepted" => format!("gap {who}: Lean rejects the file outside the proof: {} ({e})", o.lines().nth(l - 1).unwrap_or("").trim()), _ => format!("gap {who}: Lean says it {ax}") } }
-    }
-    if let (true, Some(e)) = (all, txt.lines().find_map(error)) { all = false; say.push(format!("gap: Lean or its audit rejects line {}: {}", e.0 - 1, e.1)) }
-    if all { if let Some(d) = std::path::Path::new(out).parent() { let _ = std::fs::create_dir_all(d); } std::fs::write(out, o).map_err(|e| e.to_string())?; }
-    say.push(format!("{:.0}s{}", t.elapsed().as_secs_f64(), if all { format!(", checked by Lean: {out}") } else { ", nothing written".into() }));
-    Ok((say.join("\n"), all))
-}
-
 /// Which hypotheses (binders `(h.. : ..)`) can go: every theorem again, once without each, judged together.
 pub fn needed(root: &str, target: &str) -> Res<String> {
     let src = std::fs::read_to_string(target).map_err(|e| e.to_string())?;
@@ -1048,7 +918,7 @@ pub fn needed(root: &str, target: &str) -> Res<String> {
     let scratch = Scratch::new(root)?;
     let file = format!("{}/{}.needed.lean", scratch.0.display(), std::path::Path::new(target).file_stem().unwrap().to_str().unwrap());
     std::fs::write(&file, out).map_err(|e| e.to_string())?;
-    let (t, _) = prove(root, &file, &format!("{file}.out"))?;
+    let (t, _) = crate::prove::prove(root, &file, &format!("{file}.out"), false)?;
     if t.starts_with("invalid") { return Err(t); }
     let idle: Vec<String> = names.iter().filter(|n| t.lines().any(|l| l.starts_with(&format!("ok {} ", n.0)))).map(|n| format!("{} of {}", n.2, n.1)).collect();
     Ok(if idle.is_empty() { "every hypothesis is needed, or the tool cannot do without it".into() } else { format!("not needed: {}", idle.join(", ")) } + &if by_hand.is_empty() { String::new() } else { format!("; not looked at: {}", by_hand.join(", ")) })

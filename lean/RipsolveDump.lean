@@ -2,11 +2,23 @@ import Percolator.Verify.Ripsolve
 /-! Prints a flattened statement for the `ripsolve` binary. Generated proofs do not import this. -/
 namespace Ripsolve.Flat
 open Lean Meta Elab Tactic
-/-- The same, and say what each name stands for. -/
-elab "tell_leaves" : tactic => nameAll "v" false leaf false true
+/-- The same, and say what each name stands for, at the place `n` of the file. -/
+elab "tell_leaves " n:num : tactic => do
+  let before ← Core.getAndEmptyMessageLog
+  let done ← observing (nameAll "v" false leaf false true)
+  let said ← Core.getAndEmptyMessageLog
+  Core.setMessageLog before
+  if let .error e := done then throw e
+  for m in said.toList do logInfo m!"LEAF {n.getNat} {((← m.data.toString).drop 5).trimAscii.toString}"
 /-! ### Printing -/
 def j (o : String) (xs : List Json) : Json := .arr (Json.str o :: xs).toArray
 def bad {α} (what : String) (e : Expr) : MetaM α := do throwError "UNSUPPORTED {what}: {← ppExpr e}"
+/-- Name the facts that `only_numbers` sets aside, as the leaf `!`. A goal that is not about numbers ends here, before it is opened. -/
+elab "tell_others " n:num : tactic => withMainContext do
+  let t ← instantiateMVars (← getMainTarget)
+  unless ← forallTelescope t fun _ t => numeric t do bad "goal" t
+  let hs ← (← otherFacts).mapM fun h => return (← h.getUserName).eraseMacroScopes.toString
+  logInfo m!"LEAF {n.getNat} ! {(toJson (", ".intercalate hs.toList)).compress}"
 partial def nat (e : Expr) : MetaM Json := do
   let e := e.consumeMData
   if let some n := e.rawNatLit? <|> e.nat? then return j "num" [Json.str (toString n)]
@@ -44,11 +56,11 @@ partial def prop (e : Expr) : MetaM Json := do
     bad "equation" e
   | _ => bad "statement" e
 /-- Print the facts and the goal after `flatten`. -/
-elab "flat_dump" : tactic => withMainContext do
+elab "flat_dump " n:num : tactic => withMainContext do
   let mut fs := #[]
   for d in ← getLCtx do
-    if d.isImplementationDetail || !(← isProp d.type) then continue
+    if d.isImplementationDetail || !(← isProp d.type) || d.userName.toString.startsWith "kept_" then continue
     fs := fs.push (.arr #[toJson d.userName.toString, ← prop (← instantiateMVars d.type)])
   let g ← prop (← instantiateMVars (← (← getMainGoal).getType))
-  logInfo m!"FLAT {(Json.mkObj [("facts", .arr fs), ("goal", g)]).compress}"
+  logInfo m!"FLAT {n.getNat} {(Json.mkObj [("facts", .arr fs), ("goal", g)]).compress}"
 end Ripsolve.Flat

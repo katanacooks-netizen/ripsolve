@@ -1,5 +1,7 @@
 //! ripsolve: a daemon with one loaded program, and a thin client.
-mod arith; mod carry; mod db; mod ir; mod lean; mod parse; mod search; mod smt; mod templates; mod text; mod vc;
+mod arith;
+mod place;
+mod prove; mod carry; mod db; mod ir; mod lean; mod parse; mod search; mod smt; mod templates; mod text; mod vc;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -55,7 +57,7 @@ fn serve(root: &str, name: &str) -> parse::Res<()> {
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let (flags, pos): (Vec<String>, Vec<String>) = a.into_iter().partition(|x| x == "--more" || x == "--json" || x == "--serve");
+    let (flags, pos): (Vec<String>, Vec<String>) = a.into_iter().partition(|x| x == "--more" || x == "--partial" || x == "--json" || x == "--serve");
     let has = |f: &str| flags.iter().any(|x| x == f);
     let root = std::env::var("RIPSOLVE_ROOT").unwrap_or_else(|_| {
         let e = std::env::current_exe().unwrap();
@@ -66,7 +68,7 @@ fn main() {
     if pos.len() == 2 && pos[0] == "needed" { match arith::needed(&root, &pos[1]) { Ok(t) => println!("{t}"), Err(e) => { println!("error: {}", e.chars().take(600).collect::<String>()); std::process::exit(2) } } return; }
     if pos.len() >= 2 && pos[0] == "prove" {
         let out = pos.get(2).cloned().unwrap_or_else(|| pos[1].replacen("targets/", "gen/", 1).replace(".lean", if pos[1].contains("targets/") { ".lean" } else { ".proved.lean" }));
-        match arith::prove(&root, &pos[1], &out) { Ok((t, ok)) => { println!("{t}"); std::process::exit(!ok as i32) } Err(e) => { println!("error: {}", e.chars().take(600).collect::<String>()); std::process::exit(2) } }
+        match prove::prove(&root, &pos[1], &out, has("--partial")) { Ok((t, code)) => { println!("{t}"); std::process::exit(code) } Err(e) => { println!("error: {}", e.chars().take(600).collect::<String>()); std::process::exit(2) } }
     }
     if pos.len() >= 2 && ["import", "diff", "lean"].contains(&pos[1].as_str()) {
         match lean::command(&root, &pos) { Ok(t) => println!("{t}"), Err(e) => { eprintln!("error: {e}"); std::process::exit(1) } }
