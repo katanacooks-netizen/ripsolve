@@ -78,7 +78,7 @@ pub fn carry(o: &str, scripts: &mut [(usize, usize)], ours: &str, theirs: &str) 
     }
     if need.is_empty() { return Ok(o.into()); }
     let used: Vec<&Block> = all.iter().filter(|b| need.contains(b.name.as_str())).collect();
-    if let Some(b) = used.iter().find(|b| b.term) { return Err(b.name.clone()); }
+    if let Some(b) = used.iter().find(|b| b.term && has(&rest, &b.name)) { return Err(b.name.clone()); }
     let tokens: Vec<&str> = used.iter().filter(|b| b.tactic).map(|b| b.name.as_str()).collect();
     let rename = |t: &str| tokens.iter().fold(t.to_string(), |t, k| swap(&t, k, &format!("rs_{k}")));
     let space = lines.iter().position(|l| l.starts_with("namespace "));

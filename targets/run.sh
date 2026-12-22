@@ -21,7 +21,7 @@ one() {
   d=$RUNS/$(echo "$1" | tr /. __); mkdir -p "$d"
   o=$(timeout 400 target/release/ripsolve prove "$1" "$d/out.lean"); rc=$?
   case $1 in
-    targets/false/*) if echo "$o" | grep -q "^false"; then echo "refused $1"; else echo "NOT REFUSED $1: $o" | head -5; fi;;
+    targets/false/*) if echo "$o" | grep -q "^false" && ! echo "$o" | grep -qE "^(ok|gap)"; then echo "refused $1"; else echo "NOT REFUSED $1: $o" | head -5; fi;;
     *) if [ $rc = 0 ]; then echo "ok $1: $(echo "$o" | grep -c "^ok") theorems, $(echo "$o" | tail -1 | cut -d, -f1)"; else echo "FAILED $1"; echo "$o" | grep -v "^ok" | cut -c1-300; fi;;
   esac
 }

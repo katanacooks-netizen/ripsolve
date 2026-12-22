@@ -8,7 +8,7 @@ The line names the part that is missing and often the product or quotient it lac
 
 **Can:** `UInt64`, `UInt8`, `Bool` and `Nat` with `+ - * / %`, min, max, comparisons, if-then-else, `∧ ∨ ¬ → ↔`, lean-svm `Scalar` computations (`.eval = .ok …`), products and rounded division.
 
-**Cannot:** find an induction itself, sums over lists, `∃`. It multiplies known inequalities together by itself, up to small degrees. When a rounded quotient sits inside another one, it may still report a gap; bounding the inner quotient in a theorem of its own usually closes it.
+**Cannot:** find an induction itself, sums over lists, `∃`. It multiplies known inequalities together by itself, up to small degrees, and takes `if`, `min`, `max` and a divisor that may be 0 case by case: weighted averages, shares of one amount, a deposit withdrawn at once and rounded-up shares need no helper theorem (targets/Shapes.lean, targets/Shares.lean).
 
 Typical time is 3 to 15 seconds, and one to two minutes for a large computation. Runs can go side by side, also in one clone and on the same file (give each its own `OUT`). The theorems of one file are checked together, so put related ones in one file.
 

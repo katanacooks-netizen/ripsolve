@@ -461,18 +461,28 @@ fn poly(st: &[Step], e: &V, used: &mut BTreeSet<String>) -> Option<Poly> {
         if let Some(s) = st.iter().find(|s| s.name == a && s.op == "*") { used.insert(a.into()); return times(&poly(st, &s.a, used)?, &poly(st, &s.b, used)?); }
         return (op(e) != "bool").then(|| [(vec![a.to_string()], 1)].into());
     }
-    let (a, b) = match op(e) { "+" | "*" => (poly(st, &e[1], used)?, poly(st, &e[2], used)?), "-" => return Some([(vec![lean(e)], 1)].into()), _ => return None };
+    let (a, b) = match op(e) { "+" | "*" => (poly(st, &e[1], used)?, poly(st, &e[2], used)?), "-" => return Some([(vec![lean(e)], 1)].into()), "/" if !opaque(e) => return Some([(vec![lean(e)], 1)].into()), "min" | "max" | "ite" => return Some([(vec![lean(e)], 1)].into()), _ => return None };
     if op(e) == "*" { return times(&a, &b); }
     let mut r = a;
     for (m, c) in b { let k = r.entry(m).or_insert(0); *k = k.checked_add(c)?; }
     Some(r)
 }
+fn typed(g: &Goal, x: &str) -> String { if g.vars.get(x).is_some_and(|k| k == "u64" || k == "u8") { format!("{x}.toNat") } else { x.into() } }
+/// Is `q` named in the definition `d` of a choice, or in the choices that it names?
+fn stands(n: &Names, d: &V, q: &str, depth: usize) -> bool {
+    let mut yes = false;
+    walk(d, &mut |e| if let Some(a) = atom(e) { yes |= a == q || depth > 0 && n.def.get(a).is_some_and(|d| !opaque(d) && stands(n, d, q, depth - 1)) });
+    yes
+}
 /// A script for `goal` from products of the known inequalities with small factors: z3 looks for a sum of them that gives the goal, or a
-/// positive multiple of it, when every monomial is a number of its own. Lean only multiplies out and adds up.
-fn products(p: &mut Prover, hl: &[String], hyps: &[V], goal: &V) -> Option<String> {
+/// positive multiple of it, when every monomial is a number of its own. Lean only multiplies out and adds up. With `refute` the opposite of the
+/// goal is one of the known inequalities, so that it can be multiplied by a sum.
+fn combine(p: &mut Prover, hl: &[String], hyps: &[V], goal: &V, refute: bool) -> Option<String> {
     if !["<=", "<"].contains(&op(goal)) { return None; }
+    let g = p.g;
     let mut used = BTreeSet::new();
-    let st: Vec<Step> = p.steps.iter().map(|s| Step { name: s.name.clone(), op: s.op.clone(), a: s.a.clone(), b: s.b.clone() }).collect();
+    let st: Vec<Step> = p.steps.iter().map(|s| Step { name: s.name.clone(), op: s.op.clone(), a: s.a.clone(), b: s.b.clone() })
+        .chain(p.g.facts.iter().filter(|f| f.0.starts_with('d') && op(&f.1) == "=" && ["*", "/"].contains(&op(&f.1[1])) && !opaque(&f.1[1])).map(|f| Step { name: f.0[1..].into(), op: op(&f.1[1]).into(), a: f.1[1][1].clone(), b: f.1[1][2].clone() })).collect();
     let (l, r) = (poly(&st, &goal[1], &mut used)?, poly(&st, &goal[2], &mut used)?);
     // what is known: smaller side, larger side, proof, named products in it
     let mut rows: Vec<(Poly, Poly, String, BTreeSet<String>)> = vec![];
@@ -480,17 +490,30 @@ fn products(p: &mut Prover, hl: &[String], hyps: &[V], goal: &V) -> Option<Strin
         let mut u = BTreeSet::new();
         if let (Some(mut x), Some(y)) = (poly(&st, a, &mut u), poly(&st, b, &mut u)) { if strict { *x.entry(vec![]).or_insert(0) += 1; } if x != y { rows.push((x, y, proof, u)) } }
     };
-    let given: Vec<(String, V)> = p.g.facts.iter().filter(|f| !opaque(&f.1[1])).cloned().chain(hyps.iter().enumerate().map(|(i, h)| (format!("h{i}"), h.clone()))).collect();
+    let given: Vec<(String, V)> = p.g.facts.iter().filter(|f| !opaque(&f.1[1]) && !st.iter().any(|s| f.0[1..] == s.name)).cloned().chain(hyps.iter().enumerate().map(|(i, h)| (format!("h{i}"), h.clone()))).collect();
     for (n, f) in &given { match op(f) {
         "<=" | "<" => known(&f[1], &f[2], op(f) == "<", n.clone()),
         "=" => { known(&f[1], &f[2], false, format!("(Nat.le_of_eq {n})")); known(&f[2], &f[1], false, format!("(Nat.le_of_eq {n}.symm)")) }
         _ => {}
     } }
     let by = |p: &mut Prover, t: &str| -> Option<String> { p.core(hl, t).map(|c| format!("by keep {}; closer", p.names(&c, "h"))) };
-    // a difference is a name of its own; when nothing is cut off, it adds up again
+    if refute { known(&goal[2], &goal[1], op(goal) == "<=", "no".into()) }
+    // a difference is a name of its own; when nothing is cut off, it adds up again. So are a quotient by a number and a choice
     let mut minus: BTreeMap<String, V> = BTreeMap::new();
-    for e in st.iter().flat_map(|s| [&s.a, &s.b]).chain([goal]).chain(given.iter().map(|g| &g.1)) { walk(e, &mut |e| if op(e) == "-" { minus.insert(lean(e), e.clone()); }) }
+    for e in st.iter().flat_map(|s| [&s.a, &s.b]).chain([goal]).chain(given.iter().map(|g| &g.1)) { walk(e, &mut |e| if ["-", "min", "max", "ite"].contains(&op(e)) || op(e) == "/" && !opaque(e) { minus.insert(lean(e), e.clone()); }) }
     for (t, e) in &minus {
+        if op(e) == "/" {
+            let d = lean(&e[2]);
+            known(&serde_json::json!(["*", e, e[2]]), &e[1], false, format!("(Nat.div_mul_le_self {} {d})", lean(&e[1])));
+            known(&e[1], &serde_json::json!(["*", ["+", e, ["num", "1"]], e[2]]), true, format!("(Ripsolve.Flat.quot_high (rfl : {t} = _) (by decide))"));
+            continue;
+        }
+        if op(e) != "-" {
+            for x in if op(e) == "ite" { [&e[2], &e[3]] } else { [&e[1], &e[2]] } { for (a, b) in [(e, x), (x, e)] {
+                if let Some(why) = by(p, &format!("(<= {} {})", smt(a), smt(b))) { known(a, b, false, format!("(show {} ≤ {} from {why})", lean(a), lean(b))) }
+            } }
+            continue;
+        }
         known(e, &e[1], false, format!("(Nat.sub_le _ _ : {t} ≤ _)"));
         if let Some(why) = by(p, &format!("(<= {} {})", smt(&e[2]), smt(&e[1]))) {
             let (sum, eq) = (serde_json::json!(["+", e, e[2]]), format!("Nat.sub_add_cancel (show {} ≤ {} from {why})", lean(&e[2]), lean(&e[1])));
@@ -503,31 +526,54 @@ fn products(p: &mut Prover, hl: &[String], hyps: &[V], goal: &V) -> Option<Strin
         known(&serde_json::json!(["*", me, q.b]), &q.a, false, format!("(Ripsolve.Flat.quot_low d{})", q.name));
         if let Some(pos) = by(p, &format!("(< 0 {})", smt(&q.b))) { known(&q.a, &serde_json::json!(["*", ["+", me, ["num", "1"]], q.b]), true, format!("(Ripsolve.Flat.quot_high d{} ({pos}))", q.name)) }
         for (x, d) in &p.g.names.def {
-            let mut named = false;
-            walk(d, &mut |e| named |= atom(e) == Some(&q.name));
-            if named {
+            if stands(&p.g.names, d, &q.name, 4) {
                 let Some(kind) = p.g.vars.get(x) else { continue };
                 let y = serde_json::json!([kind, x]);
                 for (a, b) in [(&y, &me), (&me, &y)] { let t = format!("(<= {} {})", smt(a), smt(b)); if let Some(why) = by(p, &t) { known(a, b, false, format!("(show {} ≤ {} from {why})", lean(a), lean(b))) } }
             }
         }
     }
+    // the nearest names first: those of the goal, then those that an inequality puts next to them
+    let of = |a: &Poly, b: &Poly| -> Vec<String> { a.keys().chain(b.keys()).flatten().cloned().collect() };
     let mut names: Vec<String> = vec![];
-    for (a, b) in std::iter::once((&l, &r)).chain(rows.iter().map(|x| (&x.0, &x.1))) { for m in a.keys().chain(b.keys()) { for x in m { if !names.contains(x) { names.push(x.clone()) } } } }
-    names.truncate(10);
-    let show = |m: &[String]| if m.is_empty() { "1".to_string() } else { m.iter().map(|x| if p.g.vars.get(x).is_some_and(|k| k == "u64" || k == "u8") { format!("{x}.toNat") } else { x.clone() }).collect::<Vec<_>>().join(" * ") };
+    for x in of(&l, &r) { if !names.contains(&x) { names.push(x) } }
+    let mut k = 0;
+    while k < names.len() { for w in &rows { let v = of(&w.0, &w.1); if v.contains(&names[k]) { for x in v { if !names.contains(&x) { names.push(x) } } } } k += 1; }
+    names.truncate(if refute { 14 } else { 10 });
+    if refute {
+        // a factor with a known value
+        let text = |p_: &Poly| if p_.is_empty() { "0".to_string() } else { p_.iter().map(|(m, c)| std::iter::once(c.to_string()).chain(m.iter().map(|x| typed(g, x))).collect::<Vec<_>>().join(" * ")).collect::<Vec<_>>().join(" + ") };
+        for (h, f) in &given { let (Some(x), Some(v)) = (atom(&f[1]), lit(&f[2])) else { continue }; if op(f) != "=" { continue; }
+            let put = |q: &Poly| -> Option<Poly> { let mut r = Poly::new(); for (m, c) in q { let n = m.iter().filter(|y| *y == x).count() as u32; let e = r.entry(m.iter().filter(|y| *y != x).cloned().collect()).or_insert(0); *e = e.checked_add(c.checked_mul(v.checked_pow(n)?)?)?; } r.retain(|_, c| *c != 0); Some(r) };
+            for i in 0..rows.len() {
+                if !rows[i].0.keys().chain(rows[i].1.keys()).any(|m| m.len() > 1 && m.iter().any(|y| y == x)) { continue; }
+                let (Some(a), Some(b)) = (put(&rows[i].0), put(&rows[i].1)) else { continue };
+                let d: Vec<String> = rows[i].3.iter().map(|x| format!(" d{x}")).collect();
+                let t = format!("(show {} ≤ {} from by have k := {}; keep k {h}{}; simp only [{h}] at *; monomials)", text(&a), text(&b), rows[i].2, d.concat());
+                rows.push((a, b, t, BTreeSet::new()));
+            }
+        }
+        // one input below another, when the assumptions say so together
+        let good: Vec<&Env> = p.runs.iter().filter(|m| p.g.given.iter().chain(hyps).all(|h| val(h, m) == Some(1))).collect();
+        let v: Vec<V> = names.iter().filter(|x| p.g.inputs.contains(x)).map(|x| serde_json::json!([p.g.vars[x], x])).collect();
+        for a in &v { for b in &v { if a != b && good.iter().all(|m| val(a, m) <= val(b, m)) {
+            if let Some(why) = by(p, &format!("(<= {} {})", smt(a), smt(b))) { let one = |e: &V| -> Poly { [(vec![atom(e).unwrap().to_string()], 1)].into() }; rows.push((one(a), one(b), format!("(show {} ≤ {} from {why})", lean(a), lean(b)), BTreeSet::new())) }
+        } } }
+    }
+    let show = |m: &[String]| if m.is_empty() { "1".to_string() } else { m.iter().map(|x| typed(g, x)).collect::<Vec<_>>().join(" * ") };
     let mut factors: Vec<Vec<String>> = vec![vec![]];
     for (i, x) in names.iter().enumerate() { factors.push(vec![x.clone()]); for y in &names[i..] { let mut m = vec![x.clone(), y.clone()]; m.sort(); factors.push(m) } }
-    let all: Vec<(usize, &Vec<String>, Poly, Poly)> = rows.iter().enumerate().flat_map(|(i, w)| factors.iter().filter_map(move |f| { let one: Poly = [(f.clone(), 1)].into(); Some((i, f, times(&w.0, &one)?, times(&w.1, &one)?)) })).collect();
     let mut scales: Vec<(Vec<String>, String)> = vec![(vec![], String::new())];
     for x in &names { let t = minus.get(x).map_or(format!("|{x}|"), smt);
         if let Some(why) = by(p, &format!("(< 0 {t})")) { scales.push((vec![x.clone()], why)) } }
+    if refute { for (x, why) in &scales[1..] { let one: Poly = [(vec![], 1)].into(); let p: Poly = [(x.clone(), 1)].into(); if !rows.iter().any(|w| w.0 == one && w.1 == p) { rows.push((one, p, format!("({why})"), BTreeSet::new())) } } scales.truncate(1); }
+    let all: Vec<(usize, &Vec<String>, Poly, Poly)> = rows.iter().enumerate().flat_map(|(i, w)| factors.iter().filter_map(move |f| { let one: Poly = [(f.clone(), 1)].into(); Some((i, f, times(&w.0, &one)?, times(&w.1, &one)?)) })).collect();
     let single: Vec<_> = scales[1..].iter().take(5).cloned().collect();
     for (i, (x, a)) in single.iter().enumerate() { for (y, b) in &single[i + 1..] { scales.push(([&x[..], &y[..]].concat(), format!("Nat.mul_pos ({a}) ({b})"))) } }
     for (m, why) in scales {
         let one: Poly = [(m.clone(), 1)].into();
         let (a, b) = (times(&l, &one)?, times(&r, &one)?);
-        let deg = a.keys().chain(b.keys()).map(|k| k.len()).max()?;
+        let deg = if refute { rows.iter().flat_map(|w| w.0.keys().chain(w.1.keys())).map(|k| k.len()).max()? } else { a.keys().chain(b.keys()).map(|k| k.len()).max()? };
         // the opposite of the goal: the right side is smaller
         let (small, mut large) = if op(goal) == "<=" { (times(&r, &one)?, times(&l, &one)?) } else { (b.clone(), a.clone()) };
         large.retain(|_, c| *c != 0);
@@ -538,20 +584,117 @@ fn products(p: &mut Prover, hl: &[String], hyps: &[V], goal: &V) -> Option<Strin
         let id: BTreeMap<&Vec<String>, usize> = seen.iter().enumerate().map(|(i, k)| (k, i)).collect();
         for (k, i) in &id { z.say(&if k.is_empty() { format!("(define-fun m{i} () Real 1.0)") } else { format!("(declare-const m{i} Real)(assert (<= 0.0 m{i}))") }) }
         let sum = |p: &Poly| format!("(+ 0.0 {})", p.iter().map(|(k, c)| format!("(* {c}.0 m{})", id[k])).collect::<Vec<_>>().join(" "));
-        z.say(&format!("(assert ({} {} {}))", if op(goal) == "<=" { "<" } else { "<=" }, sum(&small), sum(&large)));
+        if !refute { z.say(&format!("(assert ({} {} {}))", if op(goal) == "<=" { "<" } else { "<=" }, sum(&small), sum(&large))) }
         for i in &use_rows { z.say(&format!("(declare-const r{i} Bool)(assert (=> r{i} (<= {} {})))", sum(&all[*i].2), sum(&all[*i].3))) }
         let lits: Vec<String> = use_rows.iter().map(|i| format!("r{i}")).collect();
         if z.check(&lits) != Ans::Unsat { continue; }
         let mut core = z.core();
         if core.len() > 24 { continue; }
         for x in core.clone() { let less: Vec<String> = core.iter().filter(|y| **y != x).cloned().collect(); if z.check(&less) == Ans::Unsat { core = less } }
-        let mut s = String::from("·");
+        let mut s = String::from(if !refute { "·" } else if op(goal) == "<=" { "· refine Nat.le_of_not_lt fun no => ?_;" } else { "· refine Nat.lt_of_not_le fun no => ?_;" });
         for (k, x) in core.iter().enumerate() { let (i, f, ..) = &all[x[1..].parse::<usize>().ok()?]; used.extend(rows[*i].3.iter().cloned()); s.push_str(&format!(" have k{k} := Nat.mul_le_mul_right ({}) {};", show(f), rows[*i].2)); }
         if !m.is_empty() { s.push_str(&if op(goal) == "<=" { format!(" refine Ripsolve.Flat.scale_le ({}) ({why}) ?_;", show(&m)) } else { format!(" refine Nat.lt_of_mul_lt_mul_right (a := {}) ?_;", show(&m)) }) }
         s.push_str(&format!(" keep {} {}; monomials", used.iter().map(|x| format!("d{x}")).collect::<Vec<_>>().join(" "), (0..core.len()).map(|k| format!("k{k}")).collect::<Vec<_>>().join(" ")));
         return Some(s);
     }
     None
+}
+/// A script for `goal` when its choices are taken one after the other: in every case the goal without `if`, `min` and `max`.
+fn products(p: &mut Prover, hl: &[String], hyps: &[V], goal: &V) -> Option<String> {
+    combine(p, hl, hyps, goal, false).or_else(|| {
+        if !["<=", "<", "=>", "and"].contains(&op(goal)) { return None; }
+        p.z.say("(set-option :timeout 2000)");
+        let s = cases(p, hl, hyps, goal, &mut vec![], &mut 40).map(|s| format!("· {}", s.replace('\n', "\n  ")));
+        p.z.say("(set-option :timeout 20000)");
+        s
+    })
+}
+type Truth = Vec<(V, bool)>;
+fn truth(c: &V, t: &Truth) -> Option<bool> {
+    if let Some(x) = t.iter().find(|x| x.0 == *c) { return Some(x.1); }
+    match op(c) {
+        "true" => Some(true), "false" => Some(false), "not" => truth(&c[1], t).map(|x| !x),
+        "and" => match (truth(&c[1], t), truth(&c[2], t)) { (Some(false), _) | (_, Some(false)) => Some(false), (Some(true), x) => x, _ => None },
+        "or" => match (truth(&c[1], t), truth(&c[2], t)) { (Some(true), _) | (_, Some(true)) => Some(true), (Some(false), x) => x, _ => None },
+        _ => None,
+    }
+}
+/// The first atomic condition that a choice in `e`, or below it, still depends on. A divisor may be 0.
+fn undecided(p: &Prover, e: &V, t: &Truth, seen: &mut BTreeSet<String>) -> Option<V> {
+    fn atomic(c: &V, t: &Truth) -> Option<V> {
+        if truth(c, t).is_some() { return None; }
+        match op(c) { "not" => atomic(&c[1], t), "and" | "or" => atomic(&c[1], t).or_else(|| atomic(&c[2], t)), _ => Some(c.clone()) }
+    }
+    if let Some(x) = atom(e) {
+        if !seen.insert(x.into()) { return None; }
+        if let Some(s) = p.steps.iter().find(|s| s.name == x) {
+            let zero = serde_json::json!(["=", s.b, ["num", "0"]]);
+            return undecided(p, &s.b, t, seen).or_else(|| undecided(p, &s.a, t, seen)).or_else(|| if s.op == "/" { atomic(&zero, t) } else { None });
+        }
+        if let Some(d) = p.g.names.def.get(x) { return undecided(p, d, t, seen); }
+        // no definition: a value that a hypothesis gives
+        return p.g.given.iter().flat_map(conj).filter(|f| op(f) == "=").find_map(|f| if f[1] == *e { undecided(p, &f[2], t, seen) } else if f[2] == *e { undecided(p, &f[1], t, seen) } else { None });
+    }
+    match op(e) {
+        "ite" => match truth(&e[1], t) { Some(b) => undecided(p, &e[if b { 2 } else { 3 }], t, seen), None => atomic(&e[1], t) },
+        "min" | "max" => atomic(&serde_json::json!(["<=", e[1], e[2]]), t).or_else(|| undecided(p, &e[1], t, seen)).or_else(|| undecided(p, &e[2], t, seen)),
+        "num" => None,
+        _ => e.as_array()?.iter().skip(1).find_map(|x| if x.is_array() { undecided(p, x, t, seen) } else { None }),
+    }
+}
+/// `e` with every decided choice made.
+fn chosen(p: &Prover, e: &V, t: &Truth) -> V {
+    if let Some(d) = atom(e).and_then(|x| p.g.names.def.get(x)) { if ["ite", "min", "max"].contains(&op(d)) { return chosen(p, d, t); } }
+    if atom(e).is_some() || lit(e).is_some() { return e.clone(); }
+    let side = match op(e) { "ite" => truth(&e[1], t).map(|b| if b { 2 } else { 3 }), "min" => truth(&serde_json::json!(["<=", e[1], e[2]]), t).map(|b| if b { 1 } else { 2 }), "max" => truth(&serde_json::json!(["<=", e[1], e[2]]), t).map(|b| if b { 2 } else { 1 }), _ => None };
+    if let Some(i) = side { return chosen(p, &e[i], t); }
+    V::Array(e.as_array().unwrap().iter().enumerate().map(|(i, x)| if i > 0 && x.is_array() { chosen(p, x, t) } else { x.clone() }).collect())
+}
+fn cases(p: &mut Prover, hl: &[String], hyps: &[V], goal: &V, t: &mut Truth, left: &mut usize) -> Option<String> {
+    *left = left.checked_sub(1)?;
+    let h = format!("h{}", hyps.len());
+    if op(goal) == "=>" {
+        let new = conj(&goal[1]);
+        let names: Vec<String> = (0..new.len()).map(|i| format!("h{}", hyps.len() + i)).collect();
+        let l: Vec<String> = new.iter().map(|x| p.literal(&smt(x))).collect();
+        let s = cases(p, &[hl, &l].concat(), &[hyps, &new].concat(), &goal[2], t, left)?;
+        return Some(format!("rintro {}\n{s}", if names.len() == 1 { names[0].clone() } else { format!("⟨{}⟩", names.join(", ")) }));
+    }
+    if op(goal) == "and" {
+        let mut s = String::from("constructor");
+        for i in [1, 2] { let b = cases(p, hl, hyps, &goal[i], &mut t.clone(), left)?; s.push_str(&format!("\n· {}", b.replace('\n', "\n  "))); }
+        return Some(s);
+    }
+    let every: Vec<usize> = (0..p.facts.len()).collect();
+    while let Some(c) = undecided(p, goal, t, &mut BTreeSet::new()) {
+        let known = |p: &mut Prover, x: String| { let l = p.literal(&x); p.check(&every, &[hl, &[l]].concat()) == Ans::Unsat };
+        if known(p, format!("(not {})", smt(&c))) { t.push((c, true)); continue; }
+        if known(p, smt(&c)) { t.push((c, false)); continue; }
+        // both are possible
+        let (a, b) = (lean(&c[1]), if c[2].is_null() { String::new() } else { lean(&c[2]) });
+        let (split, yes, no) = match op(&c) {
+            "=" if lit(&c[2]) == Some(0) => (format!("rcases Nat.eq_zero_or_pos {a} with {h} | {h}"), c.clone(), serde_json::json!(["<", c[2], c[1]])),
+            "<=" => (format!("rcases Nat.lt_or_ge {b} {a} with {h} | {h}"), c.clone(), serde_json::json!(["<", c[2], c[1]])),
+            "<" => (format!("rcases Nat.lt_or_ge {a} {b} with {h} | {h}"), c.clone(), serde_json::json!(["<=", c[2], c[1]])),
+            _ => (format!("by_cases {h} : {}", lean(&c)), c.clone(), serde_json::json!(["not", c])),
+        };
+        let mut s = split;
+        for (v, x) in if op(&c) == "<=" { [(false, no), (true, yes)] } else { [(true, yes), (false, no)] } {
+            let l = p.literal(&smt(&x));
+            let mut u = t.clone();
+            u.push((c.clone(), v));
+            let b = cases(p, &[hl, &[l]].concat(), &[hyps, &[x]].concat(), goal, &mut u, left)?;
+            s.push_str(&format!("\n· {}", b.replace('\n', "\n  ")));
+        }
+        return Some(s);
+    }
+    if !hl.is_empty() { if let Some(c) = p.core(hl, &smt(goal)) { return Some(format!("keep {}; closer", p.names(&c, "h"))); } }
+    let g = chosen(p, goal, t);
+    let s = combine(p, hl, hyps, &g, false).or_else(|| combine(p, hl, hyps, &g, true))?;
+    if g == *goal { return Some(s); }
+    let l = p.literal(&smt(&g));
+    let c = p.core(&[hl, &[l]].concat(), &smt(goal))?;
+    Some(format!("have {h} : {} := by\n  {}\nkeep {}; closer", lean(&g), s.replace('\n', "\n  "), p.names(&c, "h")))
 }
 /// The quotients that `e` may stand for.
 fn quotients(n: &Names, e: &V, depth: usize, out: &mut Vec<(V, V)>) {

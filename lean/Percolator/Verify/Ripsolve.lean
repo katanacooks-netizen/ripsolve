@@ -502,8 +502,16 @@ elab "keep" hs:(ppSpace colGt ident)* : tactic => withMainContext do
     todo := (collectFVars {} (← instantiateMVars (← f.getType))).fvarIds.toList ++ todo
   let drop := (← getLCtx).foldl (init := #[]) fun a d => if d.isImplementationDetail || need.contains d.fvarId then a else a.push d.fvarId
   replaceMainGoal [← g.tryClearMany drop]
+/-- A number inside a product moves to the front, where `omega` reads it as a coefficient. -/
+simproc_decl number_first (_ * _) := fun e => do
+  let_expr HMul.hMul N _ _ _ a b := e | return .continue
+  unless N.isConstOf ``Nat && a.nat?.isNone do return .continue
+  if b.nat?.isSome then return .visit { expr := ← mkAppM ``HMul.hMul #[b, a], proof? := mkApp2 (mkConst ``Nat.mul_comm) a b }
+  let_expr HMul.hMul _ _ _ _ n c := b | return .continue
+  if n.nat?.isNone then return .continue
+  return .visit { expr := ← mkAppM ``HMul.hMul #[n, ← mkAppM ``HMul.hMul #[a, c]], proof? := mkApp3 (mkConst ``Nat.mul_left_comm) a n c }
 /-- Inequalities between products: write every product out, then compare the monomials. -/
 elab "monomials" : tactic => do
   for d in ← withMainContext getLCtx do if d.userName.toString.startsWith "ds" then evalTactic (← `(tactic| try subst $(mkIdent d.userName):ident))
-  evalTactic (← `(tactic| (try simp only [Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm, Nat.add_mul, Nat.mul_add, Nat.mul_one, Nat.one_mul, Nat.succ_eq_add_one] at *) <;> omega))
+  evalTactic (← `(tactic| (try simp only [Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm, Nat.add_mul, Nat.mul_add, Nat.mul_one, Nat.one_mul, Nat.succ_eq_add_one] at *) <;> (try simp only [number_first] at *) <;> omega))
 end Ripsolve.Flat
