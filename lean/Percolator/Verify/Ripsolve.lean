@@ -362,6 +362,7 @@ elab "name_results" : tactic => do
       for d in ← getLCtx do
         if d.isImplementationDetail || (← isProp d.type) then continue
         let .const c _ := (← whnfR d.type).getAppFn | continue
+        if values.contains c then continue  -- a 64-bit number is a record too
         let some info := getStructureInfo? (← getEnv) c | continue
         let isResult := fun (e : Expr) => (e.find? fun x => x.isAppOfArity ``Except.ok 3 && partOf d.fvarId x.appArg!).isSome
         let mut used := isResult (← instantiateMVars (← getMainTarget))
