@@ -7,7 +7,7 @@ Start from `steps/OracleAmmOp4.lean` (28 lines) in this repository and keep its 
 - `Enabled`: the accounts, rights, stored keys and numbers that the op asks for.
 - `Effect`: one `put ACCOUNT OFFSET VALUE` for each written 8-byte field, in the program's order.
 - `#read_handler NAME ACCOUNTS op N := MODULE.dispatch`, where `ACCOUNTS` is the number that the handler's `parseStrictN` takes.
-- The theorem, with `step_from NAME (by ripsolve)`.
+- The theorem, with `step_from NAME (by ripsolve)`. A file may hold several operations with shared definitions: `steps/forms/OracleAmm_twoOps.lean`.
 
 Write offsets as the program's constants (`AmmOff.exitRequestSlot`); the answers use the same names. To get the list of written fields, run once with `Effect` as `[]`.
 
