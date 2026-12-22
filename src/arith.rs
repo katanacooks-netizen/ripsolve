@@ -285,6 +285,18 @@ impl<'a> Prover<'a> {
                 }
             }
         }
+        // two shares of the same amount: the one with the larger ratio is larger. The ratios are compared by products that the statement has.
+        let prod = |a: &V, b: &V| st.iter().filter(|t| t.op == "*").find_map(|t| if t.a == *a && t.b == *b { Some((t.name.clone(), format!("d{}", t.name))) } else if t.a == *b && t.b == *a { Some((t.name.clone(), format!("(Ripsolve.Flat.swap d{})", t.name))) } else { None });
+        let share: Vec<(&Step, &Step)> = st.iter().filter(|q| q.op == "/").filter_map(|q| Some((q, st.iter().find(|t| t.op == "*" && atom(&q.a) == Some(&t.name))?))).collect();
+        for (q, m) in &share { for (r, n) in &share { if q.name != r.name {
+            for (i, (a, x)) in [(&m.a, &m.b), (&m.b, &m.a)].into_iter().enumerate() { for (j, (b, y)) in [(&n.a, &n.b), (&n.b, &n.a)].into_iter().enumerate() {
+                if let (Some((u, du)), Some((v, dv))) = (prod(x, &r.b), prod(y, &q.b)) {
+                    let w = |t: &Step, k: usize| if k == 0 { format!("d{}", t.name) } else { format!("(Ripsolve.Flat.swap d{})", t.name) };
+                    self.add(format!("p_{}_{}_{u}_{v}", q.name, r.name), format!("(=> (and (= {} {}) (not (= {} 0)) (<= |{u}| |{v}|)) (<= |{}| |{}|))", smt(a), smt(b), smt(&r.b), q.name, r.name),
+                        Some(format!("Ripsolve.Flat.share_ratio {} d{} {} d{} {du} {dv}", w(m, i), q.name, w(n, j), r.name)), String::new());
+                }
+            } }
+        } } }
         self.steps = st;
     }
     /// A constant that a linear term never exceeds; for a name, the least constant of the problem that works.
@@ -411,11 +423,11 @@ fn suggest(p: &mut Prover, hl: &[String], goal: &V, good: &[Env]) -> Vec<String>
         if good.is_empty() || !good.iter().all(|m| val(&e, m) == Some(1)) { continue; }
         let l = p.literal(&smt(&e));
         let mut ex = hl.to_vec(); ex.extend([ng.clone(), l]);
-        if p.check(&all, &ex) == Ans::Unsat { let t = p.g.names.show(&e); if !out.contains(&t) { out.push(t) } if out.len() == 3 { break; } }
+        if e != *goal && p.check(&all, &ex) == Ans::Unsat { let t = p.g.names.show(&e); if !out.contains(&t) { out.push(t) } if out.len() == 3 { break; } }
     }
     out
 }
-fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str) -> Res<Verdict> {
+fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, open: &str) -> Res<Verdict> {
     let mut g = Goal::read(j)?;
     g.names.leaf = names.clone();
     let g = &g;
@@ -428,7 +440,7 @@ fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str) -> Res<V
     // the same flattened statement as last time: the same script
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (j.to_string(), include_str!("arith.rs"), include_str!("../lean/Percolator/Verify/Ripsolve.lean")).hash(&mut h);
+    (open, j.to_string(), include_str!("arith.rs"), include_str!("../lean/Percolator/Verify/Ripsolve.lean")).hash(&mut h);
     let file = format!("{cache}/{:016x}", h.finish());
     if let Ok(s) = std::fs::read_to_string(&file) { return Ok(Verdict::Script(s)); }
     let mut p = Prover::new(&g, z3, &runs);
@@ -470,7 +482,7 @@ fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str) -> Res<V
     }
     // only what is used, lemmas first to last
     let mut need = p.used.clone();
-    let mut body = vec!["flatten".to_string()];
+    let mut body = vec![open.to_string()];
     for i in 0..p.facts.len() { if need.contains(&i) { if let Some(h) = &p.facts[i].have { let f = &p.facts[i]; body.push(format!("have {}{} := {h}", f.name, if f.stmt.is_empty() { String::new() } else { format!(" : {}", f.stmt) })) } } }
     need.retain(|i| p.facts[*i].name.starts_with("l_"));
     for (i, s) in &lemmas { if need.contains(i) { body.push(s.clone()) } }
@@ -498,30 +510,41 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
     let _ = std::fs::create_dir_all(&cache);
     let stem = std::path::Path::new(target).file_stem().unwrap().to_str().unwrap().to_string();
     let probe = format!("{root}/.state/gen/{stem}.probe.lean");
-    std::fs::write(&probe, src.replacen("import ", "import RipsolveDump\nimport ", 1).replace(mark, "by\n  flatten_with tell_leaves\n  flat_dump\n  sorry")).map_err(|e| e.to_string())?;
     let t = std::time::Instant::now();
-    let txt = lean_run(root, &probe)?;
-    let error = |l: &str| -> Option<(usize, String)> { let i = l.find(": error")?; let mut c = l[..i].rsplit(':'); c.next()?; Some((c.next()?.parse().ok()?, l[i + 2..].chars().take(200).collect())) };
     let names: Vec<String> = src.match_indices(mark).map(|(i, _)| { let k = src[..i].rfind("theorem ").map_or(0, |k| k + 8); src[k..].split_whitespace().next().unwrap().into() }).collect();
-    if let Some((l, e)) = txt.lines().find_map(error) { return Ok((format!("invalid statement, nothing judged: line {} of the file: {e}\n{}", l.saturating_sub(3), txt.lines().skip_while(|l| !l.contains(": error")).skip(1).take(2).map(|l| l.chars().take(160).collect::<String>()).collect::<Vec<_>>().join("\n")), false)); }
-    let mut dumps: Vec<(V, HashMap<String, String>)> = vec![];
-    let mut from = 0;
-    for (i, _) in txt.match_indices("FLAT {") {
-        let leaves = txt[from..i].match_indices("LEAF ").filter_map(|(k, _)| { let (n, t) = txt[from + k + 5..].split_once(' ')?; Some((n.into(), serde_json::Deserializer::from_str(t).into_iter::<String>().next()?.ok()?)) }).collect();
-        dumps.push((serde_json::Deserializer::from_str(&txt[i + 5..]).into_iter::<V>().next().unwrap().map_err(|e| e.to_string())?, leaves));
-        from = i;
-    }
-    if dumps.len() != names.len() { return Err(format!("{} theorems but {} flattened statements", names.len(), dumps.len())); }
+    let error = |l: &str| -> Option<(usize, String)> { let i = l.find(": error")?; let mut c = l[..i].rsplit(':'); c.next()?; Some((c.next()?.parse().ok()?, l[i + 2..].chars().take(200).collect())) };
+    // the statements as named steps, or Lean's complaint
+    let flat = |open: &str| -> Res<Result<Vec<(V, HashMap<String, String>)>, String>> {
+        std::fs::write(&probe, src.replacen("import ", "import RipsolveDump\nimport ", 1).replace(mark, &format!("by\n  {open}_with tell_leaves\n  flat_dump\n  sorry"))).map_err(|e| e.to_string())?;
+        let txt = lean_run(root, &probe)?;
+        if let Some((l, e)) = txt.lines().find_map(error) { return Ok(Err(format!("invalid statement, nothing judged: line {} of the file: {e}\n{}", l.saturating_sub(3), txt.lines().skip_while(|l| !l.contains(": error")).skip(1).take(2).map(|l| l.chars().take(160).collect::<String>()).collect::<Vec<_>>().join("\n")))); }
+        let mut dumps: Vec<(V, HashMap<String, String>)> = vec![];
+        let mut from = 0;
+        for (i, _) in txt.match_indices("FLAT {") {
+            let leaves = txt[from..i].match_indices("LEAF ").filter_map(|(k, _)| { let (n, t) = txt[from + k + 5..].split_once(' ')?; Some((n.into(), serde_json::Deserializer::from_str(t).into_iter::<String>().next()?.ok()?)) }).collect();
+            dumps.push((serde_json::Deserializer::from_str(&txt[i + 5..]).into_iter::<V>().next().unwrap().map_err(|e| e.to_string())?, leaves));
+            from = i;
+        }
+        if dumps.len() != names.len() { return Err(format!("{} theorems but {} flattened statements: {}", names.len(), dumps.len(), txt.lines().last().unwrap_or(""))); }
+        Ok(Ok(dumps))
+    };
+    let dumps = match flat("flatten")? { Ok(d) => d, Err(e) => return Ok((e, false)) };
     let z3 = std::env::var("Z3").unwrap_or_else(|_| format!("{root}/.venv/bin/z3"));
     let (mut o, mut rest, mut say, mut all) = (String::new(), src.as_str(), vec![], true);
     let mut spans = vec![];
-    for ((d, leaf), who) in dumps.iter().zip(&names) {
+    let mut wide: Option<Vec<(V, HashMap<String, String>)>> = None;
+    for (n, ((d, leaf), who)) in dumps.iter().zip(&names).enumerate() {
         let t = std::time::Instant::now();
         let i = rest.find(mark).unwrap();
         o.push_str(&rest[..i]);
         rest = &rest[i + mark.len()..];
         let from = o.lines().count();
-        let v = solve(d, &z3, leaf, &cache)?;
+        let mut v = solve(d, &z3, leaf, &cache, "flatten")?;
+        // once more with the products multiplied out
+        if let Verdict::Gap(_) = v {
+            if wide.is_none() { wide = Some(flat("expand")?.unwrap_or_default()) }
+            if let Some((e, leaf)) = wide.as_ref().unwrap().get(n) { if e != d { match solve(e, &z3, leaf, &cache, "expand")? { Verdict::Gap(_) => {} w => v = w } } }
+        }
         let ms = t.elapsed().as_secs_f64();
         match v {
             Verdict::Script(s) => { o.push_str("by\n"); o.push_str(&s); say.push(format!("ok {who} {ms:.0}s")) }
