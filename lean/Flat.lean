@@ -104,7 +104,7 @@ partial def leaf (seen : IO.Ref ExprSet) (e : Expr) : MetaM (Option Expr) := do
   | .letE _ t v b _ => match ← two t v with | some r => pure (some r) | none => leaf seen b
   | _ => pure none
 /-- Name terms of the goal (and of the hypotheses `hs`) until there are none. -/
-partial def nameAll (pre : String) (eqs : Bool) (find : IO.Ref ExprSet → Expr → MetaM (Option Expr)) (useHyps : Bool) (i : Nat := 1) : TacticM Unit := do
+partial def nameAll (pre : String) (eqs : Bool) (find : IO.Ref ExprSet → Expr → MetaM (Option Expr)) (useHyps : Bool) (tell : Bool := false) (i : Nat := 1) : TacticM Unit := do
   let g ← getMainGoal
   let hyps : Array FVarId ← g.withContext do
     if useHyps then return (← getLCtx).foldl (init := #[]) fun a d => if d.isImplementationDetail then a else a.push d.fvarId
@@ -120,11 +120,12 @@ partial def nameAll (pre : String) (eqs : Bool) (find : IO.Ref ExprSet → Expr 
       if let some e ← find seen t then return some e
     find seen (← instantiateMVars (← g.getType))
   let some t := r | return
+  if tell then g.withContext do logInfo m!"LEAF {pre}{i} {Json.compress (toJson (toString (← ppExpr t)))}"
   let arg : GeneralizeArg := { expr := t, xName? := some (.mkSimple s!"{pre}{i}"), hName? := if eqs then some (.mkSimple s!"d{pre}{i}") else none }
   let hyps ← g.withContext <| hyps.filterM fun h => return !(← h.getUserName).toString.startsWith ("d" ++ pre)
   let (_, _, g') ← g.withContext <| g.generalizeHyp #[arg] hyps
   replaceMainGoal [g']
-  nameAll pre eqs find useHyps (i + 1)
+  nameAll pre eqs find useHyps tell (i + 1)
 
 /-- Constants of the program that have to be opened: not the libraries, not plain numbers, not record fields. -/
 def ours (keepClosed : NameSet) (n : Name) : MetaM Bool := do
@@ -156,6 +157,8 @@ elab "open_program" : tactic => withMainContext do
   let t ← openAll (used.foldl .insert {}) t
   replaceMainGoal [← g.replaceTargetDefEq t]
 elab "name_leaves" : tactic => nameAll "v" false leaf false
+/-- The same, and say what each name stands for. -/
+elab "tell_leaves" : tactic => nameAll "v" false leaf false true
 elab "name_choices" : tactic => nameAll "x" true (innermost choice) false
 elab "name_steps" : tactic => nameAll "s" true (innermost step) true
 /-- The equations of the choices, over numbers. -/
@@ -168,17 +171,18 @@ elab "nat_choices" : tactic => do
     else if ty == ``UInt8 then evalTactic (← `(tactic| replace $i := congrArg UInt8.toNat $i))
     else if ty == ``Bool then evalTactic (← `(tactic| replace $i := bool_def $i))
     evalTactic (← `(tactic| try to_nat at $i:ident))
-macro "flatten" : tactic => `(tactic| (
+macro "flatten_with " l:tactic : tactic => `(tactic| (
   intros
   open_program
   try dsimp only
-  name_leaves
+  ($l:tactic)
   try (apply Iff.trans (Has.eval (by has_rule) _))
   try to_props
   name_choices
   nat_choices
   try to_nat
   name_steps))
+macro "flatten" : tactic => `(tactic| flatten_with name_leaves)
 
 /-- Keep only the named facts, and whatever they and the goal mention. -/
 elab "keep" hs:(ppSpace colGt ident)* : tactic => withMainContext do
