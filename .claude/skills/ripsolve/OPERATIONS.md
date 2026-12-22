@@ -6,6 +6,8 @@ Start from `steps/OracleAmmOp4.lean` (28 lines) in this repository and keep its 
 
 - `Enabled`: the accounts, rights, stored keys and numbers that the op asks for.
 - `Effect`: one `put ACCOUNT OFFSET VALUE` for each written 8-byte field, in the program's order. Other widths: `put8`, `put32`, `putKey` (32 bytes), `zeros ACCOUNT OFFSET LENGTH`; a key that the program writes as four words: `[..] ++ putWords ACCOUNT OFFSET KEY`. Examples: `steps/CoreOp5.lean`, `steps/LimitMatcherOp0.lean`.
+- Lamports: `(WritesPays Effect Payments)` in place of `(Writes Effect)`, with `Payments x c := [⟨FROM, TO, AMOUNT⟩]`. Closing an account pays out `(x.acct FROM).lamports`; `Enabled` then needs the sum of both balances `< 2 ^ 64`. Example: `steps/GovernanceOp9.lean`.
+- `gap … not judged` on `Effect`: list the program's own writes, in its order; the message shows them.
 - A program address: `(pda seeds x.pid).isSome = true ∧ pdaKey seeds x.pid = x.key i`, with `seeds := u32ToLeBytes TAG ++ pubkeyToBytes (x.key 0)`; example: `steps/Address.lean`. `pda_eq` says what `pda` is.
 - `#read_handler NAME ACCOUNTS op N := MODULE.dispatch`, where `ACCOUNTS` is the number that the handler's `parseStrictN` takes.
 - The theorem, with `step_from NAME (by ripsolve)`. A file may hold several operations with shared definitions: `steps/forms/OracleAmm_twoOps.lean`.

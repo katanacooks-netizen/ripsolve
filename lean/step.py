@@ -56,7 +56,7 @@ if len(parts)>1:
     print(f'{time.time()-t0:.0f}s, checked by Lean: {o}'); sys.exit(0)
 T='?'; k,op=need(r'#read_handler (\S+) \d+ op (\d+)',s,'it needs `#read_handler NAME ACCOUNTS op N := DISPATCH`').groups()
 i=s.find('theorem ',s.index('#read_handler')); T=need(r'^theorem (\S+)',s[i:],'no theorem after #read_handler')[1]; end=s.rindex('end ')
-en,ef=need(r'\(fun _ _ _ => True\) (\S+) none \(Writes (\S+?)\)',s[i:],'the theorem must end in `(fun _ => .distinct) (fun _ _ _ => True) Enabled none (Writes Effect)`').groups()
+en,ef,ef2=need(r'\(fun _ _ _ => True\)\s+(\S+)\s+none\s+\((?:Writes (\S+?)|WritesPays (\S+) \S+?)\)',s[i:],'the theorem must end in `(fun _ => .distinct) (fun _ _ _ => True) Enabled none (Writes Effect)`, or `(WritesPays Effect Payments)`').groups(); ef=ef or ef2
 call=need(r'step_from\s+\S+\s+\(by ripsolve\)',s,'the proof must be `step_from NAME (by ripsolve)`')[0]
 tool=lambda t:t.replace('import ','import Why\nimport ',1)
 # one run for both: the statement, and the claim that no path succeeds, whose counterexample is the state
@@ -66,7 +66,7 @@ open(a,'w').write(tool(s[:end])+goal('by ripsolve')+s[end:])
 if os.path.exists(z): os.remove(z)
 r=subprocess.run(['target/release/ripsolve','prove',a,z],capture_output=True,text=True,timeout=400,env={**os.environ,'RIPSOLVE_UNCHECKED':'1'}); out=r.stdout+r.stderr
 if more and not re.match(rf'ok {re.escape(T)} ',out): print(out)
-if 'in its order' in out: stop('false',said(lean('why',tool(s[:i])+f'open Ripsolve.Any.Follow in\n#writes {k} {en} {ef}\n'+s[end:])[0],'WHY') or out[:600])
+if 'in its order' in out: stop('gap',said(lean('why',tool(s[:i])+f'open Ripsolve.Any.Follow in\n#writes {k} {en} {ef}\n'+s[end:])[0],'WHY') or out[:600])
 if 'no rejection lemma: ' in out: stop('gap','no rejection lemma: '+out.split('no rejection lemma: ',1)[1].split('\n')[0][:400])
 if not os.path.exists(z): stop('invalid',out[:900])
 mine,_,reach=out.partition(' reach'); at=lambda t:re.search(r'^\s*at (.*)$',t,re.M); m=at(mine)

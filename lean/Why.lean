@@ -92,24 +92,26 @@ def wordsOfWrites (known : Array (Nat × Name)) (ws : List Expr) : MetaM Message
   let ls ← ws.mapM fun w => do
     let #[_, i, o, v] := w.getAppArgs | return s!"{← ppExpr w}"
     let (some i, some o) := (← lit? (← mkAppM ``Fin.val #[i]), ← num o) | return s!"{← ppExpr w}"
+    if o == LAM then return s!"(in Payments) the balance of account {i} := {(← words known v.appArg!).1}"
     if let (``List.replicate, #[_, m, _]) := v.getAppFnArgs then return s!"account {i}: {(← num m).getD 0} bytes from {o} on become zero"
     return s!"{← fieldName known i o "field"} := {(← words known (if v.isAppOf ``List.cons then v.getArg! 1 else v.appArg!)).1}"
   return m!"{"\n  ".intercalate ls}"
 
 /-! ### A concrete transaction from the solver's numbers -/
 
-partial def firstDone (T : Expr) (facts : List (Expr × Expr)) (k : List (Expr × Expr) → MetaM α) : MetaM (Option α) := do
+/-- The first successful path for which `k` gives something. -/
+partial def firstDone (T : Expr) (facts : List (Expr × Expr)) (k : List (Expr × Expr) → MetaM (Option α)) : MetaM (Option α) := do
   match T.getAppFnArgs with
   | (``ite, #[_, C, _, A, B]) =>
     let side (C A : Expr) := withLocalDeclD `h C fun h => firstDone A (facts ++ [(C, h)]) k
     match ← side C A with
     | some r => return some r
     | none => side (mkApp (Lean.mkConst ``Not) C) B
-  | (``Res.done, _) => some <$> k facts
+  | (``Res.done, _) => k facts
   | _ => return none
 
-/-- The first successful path as a leaf that claims `False`, with its conditions in the plain spelling. -/
-def onPath {α : Type} (tree : Name) (k : Ctx → Leaf → List Expr → TermElabM α) : TermElabM α := do
+/-- The first successful path for which `k` gives something; `k` gets it as a leaf that claims `False`. `none_`: what to do if there is none. -/
+def onPath {α : Type} (tree : Name) (k : Ctx → Leaf → TermElabM (Option α)) (none_ : TermElabM α) : TermElabM α := do
   let reads ← inferType (Lean.mkConst (tree.getPrefix ++ `reads))
   forallBoundedTelescope reads (some 9) fun ys _ => do
     let xs := ys.extract 0 6
@@ -124,9 +126,9 @@ def onPath {α : Type} (tree : Name) (k : Ctx → Leaf → List Expr → TermEla
       let ns ← IO.mkRef {}
       let run ← (controlAt MetaM fun back => do
         let r ← firstDone T [(← inferType pos, pos), (← inferType hop, hop)] fun facts => do
-          let .inl l ← leaf x ns facts (Lean.mkConst ``False) | throwError "the first successful path is impossible"
-          back do k x l (← facts.mapM fun (P, h) => return (← tidy x P h).1)
-        match r with | some r => pure r | none => throwError "no path succeeds")
+          let .inl l ← leaf x ns facts (Lean.mkConst ``False) | return none
+          back (k x l)
+        match r with | some r => pure r | none => back none_)
       return run
 
 partial def conj (P : Expr) : List Expr := match P.getAppFnArgs with
@@ -150,6 +152,7 @@ def stateWith (addresses : Array (Expr × String)) (x : Ctx) (names : Names) (pa
   let mut args : Array (Nat × String) := #[]
   let mut ixSize := 1
   let mut slot := 0
+  let mut lamports := Array.replicate n 1
   let mut clock : Array String := #[]
   let mut writable := Array.replicate n false
   let mut signer := Array.replicate n false
@@ -159,6 +162,7 @@ def stateWith (addresses : Array (Expr × String)) (x : Ctx) (names : Names) (pa
     let e := if e.isAppOf ``UInt32.toNat || e.isAppOf ``UInt64.ofNat then e.appArg! else e
     match e.getAppFnArgs with
     | (``Chain.slot, _) => slot := v
+    | (``ChainAcct.lamports, #[a]) => if let some i ← acctNo x a then lamports := lamports.set! i v
     | (``Chain.unixTimestamp, _) | (``Chain.epoch, _) => if v != 0 then clock := clock.push s!"{e.getAppFn.constName!.getString!} := {v}"
     | (``ByteArray.size, #[b]) => if b == x.ix then ixSize := max v ixSize else if let some i ← dataOf b then size := size.modify i (max v)
     | (``metaIsWritable, #[_, k]) => if let some i := x.keys.idxOf? k then writable := writable.set! i (v == 1)
@@ -195,7 +199,7 @@ def stateWith (addresses : Array (Expr × String)) (x : Ctx) (names : Names) (pa
   let list (l : Array (Nat × String)) := ", ".intercalate (l.map fun (o, b) => s!"({o}, {b})").toList
   let each (f : Nat → Option String) := (List.range n).filterMap f
   return {
-    c := (if clock.isEmpty then "" else "{ ") ++ s!"world {slot} [\n      " ++ ",\n      ".intercalate (each fun i => some s!"\{ key := {key[i]!}, owner := {owner[i]!}, lamports := 1, data := bytesOf {size[i]!} [{list fields[i]!}] }") ++ "]" ++ (if clock.isEmpty then "" else " with " ++ ", ".intercalate clock.toList ++ " }")
+    c := (if clock.isEmpty then "" else "{ ") ++ s!"world {slot} [\n      " ++ ",\n      ".intercalate (each fun i => some s!"\{ key := {key[i]!}, owner := {owner[i]!}, lamports := {lamports[i]!}, data := bytesOf {size[i]!} [{list fields[i]!}] }") ++ "]" ++ (if clock.isEmpty then "" else " with " ++ ", ".intercalate clock.toList ++ " }")
     pid := pid
     ms := "[" ++ ", ".intercalate (each fun i => some s!"⟨{key[i]!}, {writable[i]!}⟩") ++ "]"
     sg := "[" ++ ", ".intercalate (each fun i => if signer[i]! then some key[i]! else none) ++ "]"
@@ -241,18 +245,6 @@ def modelOf (xs : Array (TSyntax `ident)) (vs : Array (TSyntax `num)) : Name →
   let l := (xs.zip vs).map fun (x, v) => (x.getId, v.getNat)
   fun n => (l.find? (·.1 == n)).elim 0 (·.2)
 
-elab "reach_from " nm:ident t:term:max : term => do
-    onPath (← realizeGlobalConstNoOverload (mkIdent (nm.getId ++ `tree))) fun _ l _ => do
-      let leaves : IO.Ref (Array (Leaf × Expr)) ← IO.mkRef #[]
-      let _ ← hole leaves l
-      solveAll (← leaves.get) t
-    return Lean.mkConst ``True.intro
-
-/-- Prints the proof of `Can`: the state in which the first successful path of the tree is taken. -/
-elab "#state " nm:ident "[" xs:(ident " = " num),* "]" : command => Command.liftTermElabM do
-  let s ← onPath (← realizeGlobalConstNoOverload (mkIdent (nm.getId ++ `tree))) fun x l _ => state x l.names l.path (modelOf (xs.getElems.map (⟨·.raw[0]⟩)) (xs.getElems.map (⟨·.raw[2]⟩)))
-  logInfo m!"STATE\n  ⟨{s.args},\n    by decide, ⟨by unfold AgaveTxBounds; decide +kernel, by decide +kernel⟩, by decide +kernel, by decide +kernel, by check_enabled⟩"
-
 /-! ### Why a statement is false -/
 
 def compute (e : Expr) : MetaM Expr := do ofExceptKernelException (Kernel.whnf (← getEnv) (← getLCtx) (← instantiateMVars e))
@@ -277,6 +269,29 @@ partial def holds (P : Expr) : MetaM Bool := do
   | (``Or, #[a, b]) => return (← holds a) || (← holds b)
   | (``Not, #[a]) => return !(← holds a)
   | _ => truth P
+/-- A leaf's statement with the solver's numbers. -/
+def valued (l : Leaf) (model : Name → Nat) : Expr :=
+  let at_ := (l.names.vals.map fun (_, v, n, t) => (v, if t.isConstOf ``Nat then mkNatLit (model n) else if t.isConstOf ``UInt64 then u64 (model n)
+      else if t.isConstOf ``UInt8 then toExpr (UInt8.ofNat (model n)) else toExpr (model n == 1))) ++ l.names.props.map fun (_, v, n) => (v, toExpr (model n == 1))
+  l.stmt.replace fun e => (at_.find? (·.1 == e)).map (·.2)
+
+/-- The claim that none of the first 8 successful paths can be taken. -/
+elab "reach_from " nm:ident t:term:max : term => do
+  let leaves : IO.Ref (Array (Leaf × Expr)) ← IO.mkRef #[]
+  onPath (← realizeGlobalConstNoOverload (mkIdent (nm.getId ++ `tree))) (fun _ l => do
+    let _ ← hole leaves l
+    if (← leaves.get).size < 8 then return none
+    solveAll (← leaves.get) t; return some ()) do solveAll (← leaves.get) t
+  return Lean.mkConst ``True.intro
+
+/-- Prints the proof of `Can`: a state in which a successful path of the tree is taken. -/
+elab "#state " nm:ident "[" xs:(ident " = " num),* "]" : command => Command.liftTermElabM do
+  let model := modelOf (xs.getElems.map (⟨·.raw[0]⟩)) (xs.getElems.map (⟨·.raw[2]⟩))
+  let s ← onPath (← realizeGlobalConstNoOverload (mkIdent (nm.getId ++ `tree))) (fun x l => do
+    if ← holds (valued l model) then return none
+    some <$> state x l.names l.path model) (throwError "the solver's numbers fit no successful path")
+  logInfo m!"STATE\n  ⟨{s.args},\n    by decide, ⟨by unfold AgaveTxBounds; decide +kernel, by decide +kernel⟩, by decide +kernel, by decide +kernel, by check_enabled⟩"
+
 /-- The conjuncts of `P`, definitions of the statement opened only to find them. -/
 partial def parts (P : Expr) : MetaM (List Expr) := do
   let P := P.headBeta
@@ -307,11 +322,9 @@ partial def focus (now : Expr → Expr) (P : Expr) (want : Bool) : MetaM Expr :=
 
 elab "why_from " nm:ident "[" xs:(ident " = " num),* "]" : term <= expected => do
     let model := modelOf (xs.getElems.map (⟨·.raw[0]⟩)) (xs.getElems.map (⟨·.raw[2]⟩))
-    stepWith nm expected fun zs x T En W leaves => do
+    stepWith nm expected fun zs x T En W P leaves => do
     for (l, _) in leaves do
-      let at_ := (l.names.vals.map fun (_, v, n, t) => (v, if t.isConstOf ``Nat then mkNatLit (model n) else if t.isConstOf ``UInt64 then u64 (model n)
-          else if t.isConstOf ``UInt8 then toExpr (UInt8.ofNat (model n)) else toExpr (model n == 1))) ++ l.names.props.map fun (_, v, n) => (v, toExpr (model n == 1))
-      if ← holds (l.stmt.replace fun e => (at_.find? (·.1 == e)).map (·.2)) then continue
+      if ← holds (valued l model) then continue
       let s ← state x l.names l.path model
       let real ← terms x s
       let now := x.at real
@@ -363,8 +376,11 @@ elab "why_from " nm:ident "[" xs:(ident " = " num),* "]" : term <= expected => d
         let sides ← sides P
         throwError "WHY the op ACCEPTS this state, but Enabled is false.\n  Enabled asks: {p}{sides}{← values vals}"
       | (``Res.done, #[_, ws]), none =>
-        let some mine := items ws | throwError "writes"
+        let some all := items ws | throwError "writes"
+        let mine ← all.filterM fun a => return (← num (a.getArg! 2)) != some LAM
+        let some pays ← itemsOf (← openLocal P) | throwError "payments"
         let some spec ← itemsOf (← openLocal W) | throwError "writes"
+        let inputs ← mkAppOptM ``inp (#[none] ++ (zs.extract 0 6).map some)
         for a in mine.reverse, b in spec do
           let #[_, i, o, v] := a.getAppArgs | throwError "write"
           let w := (← whnf b).getAppArgs[3]!
@@ -375,7 +391,18 @@ elab "why_from " nm:ident "[" xs:(ident " = " num),* "]" : term <= expected => d
             let (a, b) := ((← words known (of v)).2, (← words known (of w)).2)
             let once (a b : Array (Name × Expr)) := a.filter fun x => !b.any (·.1 == x.1)
             let vals := once a b ++ once b a ++ a
+            let iF ← mkAppM ``Fin.ofNat #[mkNatLit x.n, mkNatLit i]
+            let (left, _) ← balance (← mkAppM ``ChainAcct.lamports #[← mkAppM ``Query.Inputs.acct #[inputs, iF]]) iF i ws
+            if (← number left) == "0" then
+              throwError "WHY GAP not judged: Effect lists another value than the op writes at {← fieldName known i ((← num o).getD 0) "field"}, but the op closes this account, so the statement may still be true. Give the value that the op writes.\n  the op writes: {p}\n  Effect says: {q}"
             throwError "WHY the op ACCEPTS, but Effect differs at {← fieldName known i ((← num o).getD 0) "field"}.\n  the op writes: {p}\n  Effect says: {q}{← values vals}"
+        for k in [0:x.n] do
+          let i ← mkAppM ``Fin.ofNat #[mkNatLit x.n, mkNatLit k]
+          let l ← mkAppM ``ChainAcct.lamports #[← mkAppM ``Query.Inputs.acct #[inputs, i]]
+          let (has, _) ← balance l i k ws
+          let says ← payments l k pays
+          let (p, q) := (← number has, ← number says)
+          if p != q then throwError "WHY the op ACCEPTS, but Payments leave another balance for account {k}.\n  the op leaves: {p}\n  Payments leave: {q}{← values ((← words known has).2 ++ (← words known says).2)}"
       | _, _ => pure ()
       throwError "WHY GAP the solver's counterexample does not hold on a concrete transaction, so this is not evidence against the statement.\n  it takes these as independent: {", ".intercalate (l.names.props.map fun (_, _, n) => n.toString).toList}"
     throwError "WHY GAP no path of the tree is broken by the solver's numbers"
@@ -395,6 +422,6 @@ elab "#writes " nm:ident en:ident ef:ident : command => Command.liftTermElabM do
       let some l := items ws | return
       let s ← (← wordsOfWrites known l.reverse).toString
       if !(← out.get).contains s then out.modify (·.push s)
-    logInfo m!"WHY Effect must list the fields that the handler writes, in its order:\n  {"\n or, on another path:\n  ".intercalate (← out.get).toList}"
+    logInfo m!"WHY not judged: Effect must list the fields that the handler writes, in its order:\n  {"\n or, on another path:\n  ".intercalate (← out.get).toList}"
 end Follow
 end Ripsolve.Any

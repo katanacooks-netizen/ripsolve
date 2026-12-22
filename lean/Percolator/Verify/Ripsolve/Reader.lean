@@ -301,6 +301,18 @@ partial def back (f : Name) (d i : Expr) (iv : Nat) (k : Nat) (fitd : Expr) (ws 
   | _ => return (here, ← mkEqRefl here)
 where mkNatLE (a b : Expr) : Expr := mkApp4 (mkConst ``LE.le [0]) (mkConst ``Nat) (mkConst ``instLENat) a b
 
+/-- `lam l i ws = v`: the balance of account `i` after the writes. -/
+partial def balance (l i : Expr) (iv : Nat) (ws : Expr) : MetaM (Expr × Expr) := do
+  let here ← mkAppM ``lam #[l, i, ws]
+  let (``List.cons, #[_, w, r]) := (← whnfR ws).getAppFnArgs | return (l, ← mkExpectedTypeHint (← mkEqRefl l) (← mkEq here l))
+  let #[_, j, o, bs] := w.getAppArgs | throwError "write"
+  let isLam := (← lit? o) == some LAM
+  if isLam && (← lit? (← mkAppM ``Fin.val #[j])) == some iv then
+    return (bs.appArg!, ← mkExpectedTypeHint (← mkAppOptM ``lam_hit #[none, r, l, bs.appArg!, i]) (← mkEq here bs.appArg!))
+  let (v, h) ← balance l i iv r
+  let ne ← mkDecideProof (mkApp (mkConst ``Not) (← mkAppM ``And #[← mkEq j i, ← mkEq o (mkConst ``LAM)]))
+  return (v, ← mkEqTrans (← mkAppOptM ``lam_miss #[none, r, l, i, w, ne]) h)
+
 /-! ### Steps -/
 
 inductive Step
@@ -329,6 +341,10 @@ partial def settled (now : Now) (P : Expr) : M (Option (Expr × Expr)) := do
   if let some f ← factFor now P then return some (mkConst ``True, ← mkAppM ``eq_true #[f])
   if let some f ← factFor now (mkApp (mkConst ``Not) P) then return some (mkConst ``False, ← mkAppM ``eq_false #[f])
   let (``Eq, #[_, a, k]) := P.getAppFnArgs | return none
+  if let (``Query.Inputs.key, #[_, _, i]) := a.getAppFnArgs then if let (``Query.Inputs.key, #[_, _, j]) := k.getAppFnArgs then
+    let e ← read
+    if (← lit? (← mkAppM ``Fin.val #[i])) != (← lit? (← mkAppM ``Fin.val #[j])) then
+      return some (mkConst ``False, ← mkExpectedTypeHint (← mkAppOptM ``keys_differ #[none, none, none, none, none, none, e.S, e.hl, i, j, rflFalse]) (← mkEq P (mkConst ``False)))
   if k.hasFVar || !a.hasFVar then return none
   let rec look : List (Expr × Expr) → M (Option Expr)
     | [] => return none
@@ -425,6 +441,11 @@ def source (now : Now) (q : Expr) : M (Expr × (Expr → Nat → M Expr)) := do
     return (← mkAppM ``And.left #[r], fun i k' => do mkAppM ``after_all #[e.S, e.hl, i, ← mkAppM ``And.right #[r], mkRawNatLit k'])
   | _ => refuse "source of a key copy" q
 
+/-- `readPubkey t p = v`. Where only a refusal is to be shown, a key of an unknown account is just what memory holds. -/
+def keyOr (now : Now) (p : Expr) : M Expr := do
+  try return (← key now p).2
+  catch err => if (← read).refuse then mkEqRefl (← mkAppM ``readPubkey #[now.t, p]) else throw err
+
 /-- The rule for a primitive, if it has one. -/
 def rule (now : Now) (m : Expr) : M (Option Step) := do
   let e ← read
@@ -461,6 +482,10 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
         | 8, 72 => pure ``hdr_lamports | 8, 80 => pure ``hdr_size | 8, 8 => pure ``key_w0 | 8, 16 => pure ``key_w1 | 8, 24 => pure ``key_w2 | 8, 32 => pure ``key_w3
         | _, _ => refuse "header field" m
       unless i < e.n do refuse "account beyond the given account count" m
+      if l == ``hdr_lamports then
+        let iE ← fin i
+        let (v, hv) ← balance (← mkAppM ``ChainAcct.lamports #[← mkAppM ``Query.Inputs.acct #[e.x, iE]]) iE i now.ws
+        return some (.val v (← mkAppM l #[now.h, iE, hp, rflNat k, hv]))
       okVal (← mkAppM l #[now.h, ← fin i, hp, rflNat k])
     | .data i =>
       let (iE, d, size) ← acct i
@@ -533,17 +558,20 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
   | (``AccountView.isWritable, #[s]) => okVal (← mkAppM ``rd_writable #[now.h, ← slotIn s])
   | (``AccountView.dataLen, #[s]) => okVal (← mkAppM ``rd_size #[now.h, ← slotIn s])
   | (``pubkeyEq, #[p, q]) =>
-    -- where only a refusal is to be shown, a key of an unknown account is just what memory holds
-    let keyOr (p : Expr) : M Expr := do try return (← key now p).2 catch err => if e.refuse then mkEqRefl (← mkAppM ``readPubkey #[now.t, p]) else throw err
-    let ha ← keyOr p
-    let hb ← keyOr q
+    let ha ← keyOr now p
+    let hb ← keyOr now q
     okVal (← mkAppM ``rd_keyEq #[ha, hb])
   | (``rawLoadU8, #[p]) => load 1 p ``byteArrayRead ``raw_8 (some ``raw_ix8)
   | (``rawLoadU32, #[p]) => load 4 p ``byteArrayReadU32 ``raw_32 none
   | (``rawLoadU64, #[p]) => load 8 p ``byteArrayReadU64 ``raw_64 (some ``raw_ix64)
   | (``rawStoreU8, #[p, v]) => store 1 p v ``raw_st8
   | (``rawStoreU32, #[p, v]) => store 4 p v ``raw_st32
-  | (``rawStoreU64, #[p, v]) => store 8 p v ``raw_st64
+  | (``rawStoreU64, #[p, v]) =>
+    if let (.slot i, o, hp) ← ptr p then if (← lit? o) == some 72 && i < e.n then
+      let iE ← fin i
+      let some wr ← factFor now (← mkEq (← mkAppM ``Query.Inputs.writable #[e.x, iE]) (mkConst ``Bool.true)) | refuse "store to an account that was not checked writable" m
+      return ← wrote (← mkAppM ``raw_pay #[now.h, iE, hp, rflNat 72, wr, v])
+    store 8 p v ``raw_st64
   | (``pubkeyCopy, #[p, q]) =>
     let (k, iE, o, hp, wr, own, fit) ← target 32 p
     let (_, hv) ← key now q
@@ -583,8 +611,8 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
     return none
   | _ => return none
 where
-  /-- the slot after the first `n` exists -/
-  isThere (e : Env) : MetaM Expr := do mkAppM ``Nat.lt_of_lt_of_le #[← mkExpectedTypeHint (le (e.n + 1) e.count) (← mkAppM ``LT.lt #[mkNatLit e.n, mkNatLit e.count]), e.countH]
+  /-- slot `i` exists -/
+  isThere (e : Env) (i : Nat := e.n) : MetaM Expr := do mkAppM ``Nat.lt_of_lt_of_le #[← mkExpectedTypeHint (le (i + 1) e.count) (← mkAppM ``LT.lt #[mkNatLit i, mkNatLit e.count]), e.countH]
   mkSlot (e : Env) (k : Nat) : Expr :=
   let s := e.pre  -- `S.slots.sPreCpi cpi`
   mkAppN (mkConst ``TxSlotBundle.slotPtr) (s.getAppArgs.pop.push (mkNatLit k))
@@ -837,7 +865,7 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
           let nz ← nonzero now a l
           if let some (_, c, hp) ← cell a l then return ← mkAppM ``seed_cell #[c.pf, hp, rflNat c.off, le l 32, nz]
           match l with
-          | 32 => mkAppM ``seed_key #[(← key now a).2, nz]
+          | 32 => mkAppM ``seed_key #[← keyOr now a, nz]
           | 8 =>
             let some (.val _ r) ← rule now (← mkAppM ``rawLoadU64 #[a]) | refuse "seed" a
             mkAppM ``seed_64 #[r, nz]
@@ -945,7 +973,9 @@ where
     | .stack x =>
       let some b := now.bufs.find? (·.p == .fvar x) | refuse "address" p
       mkAppM ``nz_stack #[b.pf, hp, rflNat k, le k b.size]
-    | .slot i => mkAppM ``nz_slot #[e.S, e.hl, ← fin i, hp, rflNat k, le k 88]
+    | .slot i =>
+      if e.refuse && e.n ≤ i && i < e.count then return ← mkAppM ``nz_next #[e.S, ← rule.isThere e i, hp, rflNat k, le k 40]
+      mkAppM ``nz_slot #[e.S, e.hl, ← fin i, hp, rflNat k, le k 88]
     | .data i =>
       let (iE, _, size) ← acct i
       mkAppM ``nz_data #[e.S, e.hl, iE, mkRawNatLit l, hp, rflNat k, ← fits now (k + l) size p]

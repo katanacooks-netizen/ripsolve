@@ -106,6 +106,7 @@ partial def nameOf (x : Ctx) (e : Expr) (i : Nat) : MetaM Name := do
       if let some i ← acctNo x a then return .mkSimple s!"acc{i}_{w}"
     return other
   | (``Chain.slot, _) => return `slot
+  | (``ChainAcct.lamports, #[a]) => return (← acctNo x a).elim other fun i => .mkSimple s!"lamports{i}"
   | (``Chain.unixTimestamp, _) => return `unix_time
   | (``Chain.epoch, _) => return `epoch
   | _ => return other

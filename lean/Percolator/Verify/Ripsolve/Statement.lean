@@ -41,6 +41,21 @@ def putWords {n : Nat} (i : Fin n) (off : UInt64) (k : Pubkey) : List (Wr n) :=
 def Writes {n : Nat} (W : Query.Inputs (Fin n) → Chain → List (Wr n)) (x : Query.Inputs (Fin n)) (s : Scope) (c : Chain) : Pubkey → Option ChainAcct :=
   (con x (W x c).reverse).commit s c
 
+/-- A payment: `amount` lamports go from account `src` to account `dst`. -/
+structure Pay (n : Nat) where
+  src : Fin n
+  dst : Fin n
+  amount : UInt64
+/-- The payments, in this order, as `Contract.transfer` of lean-svm. -/
+def pays {n : Nat} (x : Query.Inputs (Fin n)) : List (Pay n) → Contract
+  | [] => .require true
+  | p :: ps => .seq (.transfer (x.key p.src) (x.key p.dst) p.amount) (pays x ps)
+/-- The accounts after the transaction: exactly the fields `W` are written and exactly the payments `P` are made. An account left without
+lamports no longer exists: that is part of `Contract.commit`. -/
+def WritesPays {n : Nat} (W : Query.Inputs (Fin n) → Chain → List (Wr n)) (P : Query.Inputs (Fin n) → Chain → List (Pay n))
+    (x : Query.Inputs (Fin n)) (s : Scope) (c : Chain) : Pubkey → Option ChainAcct :=
+  (Contract.seq (con x (W x c).reverse) (pays x (P x c))).commit s c
+
 /-! ### A concrete transaction -/
 
 /-- `size` bytes with these fields at these offsets, and zero elsewhere. -/
