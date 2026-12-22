@@ -69,6 +69,18 @@ impl Names {
             "ite" => format!("(if {} then {} else {})", self.term(&e[1], depth), self.term(&e[2], depth), self.term(&e[3], depth)), "min" | "max" => format!("{}{}", op(e), b(",").replace(" ,", ",")), o => b(o),
         }
     }
+    /// `text`, with a line for every short name in it that the promise does not have.
+    fn explain(&self, text: String) -> String {
+        let (mut out, mut seen, mut i) = (text, BTreeSet::new(), 0);
+        while seen.len() < 5 {
+            let Some(w) = out[i..].split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.').find(|w| self.def.contains_key(*w) && !seen.contains(*w)).map(String::from) else { break };
+            let d = &self.def[&w];
+            let t = [3, 2, 1, 0].iter().map(|k| self.term(d, *k)).find(|t| t.len() < 160).unwrap_or_else(|| self.term(d, 0));
+            out.push_str(&format!("\n  where {w} = {}", t.chars().take(300).collect::<String>()));
+            seen.insert(w); i = 0;
+        }
+        out
+    }
     fn show(&self, e: &V) -> String { for d in [6, 4, 2, 1, 0] { let t = self.term(e, d); if t.len() < 260 || d == 0 { return t.chars().take(400).collect(); } } String::new() }
 }
 /// The term a defining fact gives to `x`.
@@ -276,6 +288,7 @@ impl<'a> Prover<'a> {
         // rarely needed, so tried only when the rest is not enough: larger factors give a larger product; a product with a quotient
         for s in st.iter().filter(|s| s.op == "*") {
             let (n, a, b) = (&s.name, smt(&s.a), smt(&s.b));
+            self.add(format!("p_{n}_zero"), format!("(=> (= |{n}| 0) (or (= {a} 0) (= {b} 0)))"), Some(format!("Ripsolve.Flat.zero_factor d{n}")), String::new());
             for t in st.iter().filter(|t| t.name != s.name) {
                 let (m, c, d) = (&t.name, smt(&t.a), smt(&t.b));
                 if t.op == "*" {
@@ -419,7 +432,7 @@ impl<'a> Prover<'a> {
                 let real = match s.op.as_str() { "*" => k[0].checked_mul(k[1]), "/" => Some(k[0].checked_div(k[1]).unwrap_or(0)), _ => Some(if k[1] == 0 { k[0] } else { k[0] % k[1] }) };
                 if real == Some(k[2]) { continue; }
                 fixed = true;
-                why = format!("it needs a fact about {} = {} {} {} that has no lemma", s.name, lean(&s.a), s.op, lean(&s.b));
+                why = format!("missing: a bound on {} {} {}, stated as a theorem of its own", self.g.names.show(&s.a), s.op, self.g.names.show(&s.b));
                 z.say(&match s.op.as_str() {
                     "*" => format!("(assert (=> (= {a} {0}) (= |{2}| (* {0} {b}))))(assert (=> (= {b} {1}) (= |{2}| (* {1} {a}))))", k[0], k[1], s.name),
                     o => format!("(assert (=> (= {b} {}) (= |{}| {})))", k[1], s.name, if k[1] == 0 { if o == "/" { "0".into() } else { a.clone() } } else { format!("({} {a} {})", if o == "/" { "div" } else { "mod" }, k[1]) }),
@@ -434,7 +447,22 @@ impl<'a> Prover<'a> {
 
 enum Verdict { Script(String), False(String), Gap(String) }
 /// Statements that hold on every sample and would close the goal, at most three.
+/// The quotients that `e` may stand for.
+fn quotients(n: &Names, e: &V, depth: usize, out: &mut Vec<(V, V)>) {
+    if let Some(d) = atom(e).and_then(|a| n.def.get(a)) { if depth > 0 { quotients(n, d, depth - 1, out) } return; }
+    match op(e) { "/" => out.push((e[1].clone(), e[2].clone())), "ite" => { quotients(n, &e[2], depth, out); quotients(n, &e[3], depth, out) } _ => {} }
+}
 fn suggest(p: &mut Prover, hl: &[String], goal: &V, good: &[Env]) -> Vec<String> {
+    // `l ≤ n / d` follows from `l * d ≤ n`, which has one rounding less
+    if op(goal) == "<=" && !good.is_empty() {
+        let mut q = vec![];
+        quotients(&p.g.names, &goal[2], 4, &mut q);
+        for (n, d) in q {
+            let e = serde_json::json!(["<=", ["*", goal[1], d], n]);
+            let known = p.g.given.iter().any(|g| p.g.names.show(g) == p.g.names.show(&e));
+            if !known && good.iter().all(|m| val(&d, m) == Some(0) || val(&e, m) == Some(1)) { return vec![p.g.names.show(&e)]; }
+        }
+    }
     let mut near = vars_of(&smt(goal));
     for _ in 0..2 { for s in &p.steps { if near.contains(&s.name) { near.extend(vars_of(&smt(&s.a))); near.extend(vars_of(&smt(&s.b))); } } }
     let v: Vec<String> = near.into_iter().filter(|x| p.g.vars[x] != "bool").take(12).collect();
@@ -442,14 +470,14 @@ fn suggest(p: &mut Prover, hl: &[String], goal: &V, good: &[Env]) -> Vec<String>
     let mut c: Vec<V> = vec![];
     for x in &v { for y in &v { if x != y { c.push(serde_json::json!(["<=", ev(x), ev(y)])); if x < y { c.push(serde_json::json!(["=", ev(x), ev(y)])) } } } }
     for x in &v { for y in &v { for z in &v { for w in &v { if x < y && z < w && x != z && x != w && y != z && y != w { c.push(serde_json::json!(["<=", ["+", ev(x), ev(y)], ["+", ev(z), ev(w)]])) } } } } }
-    let mut out = vec![];
+    let mut out: Vec<String> = vec![];
     let ng = p.literal(&format!("(not {})", smt(goal)));
     let all: Vec<usize> = (0..p.facts.len()).collect();
     for e in c {
         if good.is_empty() || !good.iter().all(|m| val(&e, m) == Some(1)) { continue; }
         let l = p.literal(&smt(&e));
         let mut ex = hl.to_vec(); ex.extend([ng.clone(), l]);
-        if e != *goal && p.check(&all, &ex) == Ans::Unsat { let t = p.g.names.show(&e); if !out.contains(&t) { out.push(t) } if out.len() == 3 { break; } }
+        if e != *goal && p.check(&all, &ex) == Ans::Unsat { let t = p.g.names.show(&e); if !out.contains(&t) { out.push(t) } if !out.is_empty() { break; } }
     }
     out
 }
@@ -488,7 +516,7 @@ fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, open: &s
                     Some(c) => Ok(format!("· keep {}; closer", p.names(&c, "h"))),
                     None => Err(match p.refute(z3, &[&g.given[..], hy].concat(), &go[i]) {
                         Ok(m) => Verdict::False(say(arrow, hy, &go[i], &m)),
-                        Err(why) => { let f = suggest(&mut p, &hl[s], &go[i], &goods[s]); Verdict::Gap(format!("{arrow} {}\n  {why}{}", p.g.names.show(&go[i]), f.iter().map(|x| format!("\n  try: {x}")).collect::<String>())) } }) };
+                        Err(why) => { let f = suggest(&mut p, &hl[s], &go[i], &goods[s]); Verdict::Gap(p.g.names.explain(format!("{arrow} {}{}", p.g.names.show(&go[i]), f.first().map_or(format!("\n  {why}"), |x| format!("\n  prove this first, it is enough and holds in every sample: {x}"))))) } }) };
                 if r.is_err() { next.store(jobs.len(), std::sync::atomic::Ordering::Relaxed) }
                 out.push((k, r));
             }

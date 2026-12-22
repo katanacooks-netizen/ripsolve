@@ -35,7 +35,7 @@ theorem withdrawCompute_iff (r : WithdrawRead) (free' tot' bal' : UInt64) :
     · keep h0; closer
     · keep h0; closer
     · keep ds1 b_v1 h0 h2; closer
-    · keep ds1 ds2 b_v1 h1 h2; closer
+    · keep ds1 ds2 b_v2 h1 h2; closer
     · keep h3; closer
     · keep h4; closer
     · keep ds1 b_free' b_v1 h5; closer

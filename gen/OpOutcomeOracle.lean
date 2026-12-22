@@ -30,26 +30,22 @@ theorem oracleCompute_iff (pre : Market) (slot : UInt64) (ix : ByteArray) (kL kS
   have b_x12 := x12.toNat_lt
   have b_x14 := x14.toNat_lt
   have b_x21 := x21.toNat_lt
-  have z_s7 := Ripsolve.Flat.mul_zero_or ds7
-  have z_s11 := Ripsolve.Flat.mul_zero_or ds11
   have a_s15_s11 := Ripsolve.Flat.same2 (· * ·) ds15 ds11
   have a_s15_s12 := Ripsolve.Flat.same2 (· * ·) ds15 ds12
-  have z_s16 := Ripsolve.Flat.mul_zero_or ds16
   have a_s16_s11 := Ripsolve.Flat.same2 (· * ·) ds16 ds11
   have a_s16_s12 := Ripsolve.Flat.same2 (· * ·) ds16 ds12
   have t_s23 := Ripsolve.Flat.share_le' ds11 ds23
-  have m_s23 := Ripsolve.Flat.div_le ds23
   have a_s27_s23 := Ripsolve.Flat.same2 (· / ·) ds27 ds23
   have a_s28_s24 := Ripsolve.Flat.same2 (· / ·) ds28 ds24
   have a_s29_s24 := Ripsolve.Flat.same2 (· / ·) ds29 ds24
   have t_s30 := Ripsolve.Flat.share_le' ds16 ds30
-  have m_s30 := Ripsolve.Flat.div_le ds30
   have a_s30_s23 := Ripsolve.Flat.same2 (· / ·) ds30 ds23
   have m_s36 : s32 ≤ 4294967295 ∧ x4.toNat ≤ 720000 → s36 ≤ 3092376452400000 := Ripsolve.Flat.mul_le 4294967295 720000 ds36
   have z_s42 := Ripsolve.Flat.mul_zero_or ds42
   have a_s42_s36 := Ripsolve.Flat.same2 (· * ·) ds42 ds36
   have z_s43 := Ripsolve.Flat.mul_zero_or ds43
   have a_s43_s38 := Ripsolve.Flat.same2 (· * ·) ds43 ds38
+  have z_s46 := Ripsolve.Flat.mul_zero_or ds46
   have a_s46_s7 := Ripsolve.Flat.same2 (· * ·) ds46 ds7
   have l_x21 : x21.toNat = s10 := by keep ds10 dx21; closer
   have l_x26 : x26.toNat = x25.toNat := by keep dx25 dx26 dx21 ds34 dx24 t_s23; closer
@@ -78,17 +74,17 @@ theorem oracleCompute_iff (pre : Market) (slot : UInt64) (ix : ByteArray) (kL kS
     · keep ds6 dx7 ds31 dx3 h6 h8 h11; closer
     · keep h10; closer
     · keep dx6 dx7 ds40 dx5 l_s44 h11; closer
-    · keep ds21 ds33 dx9 z_s7 l_s47 h12 h13; closer
+    · keep ds21 ds33 dx9 z_s46 l_s45 l_s46 l_s47 h12 h13; closer
     · keep h5; closer
     · keep ds6 ds31 dx3 ds39 z_s42 z_s43 l_s41 l_s43 l_s44 h5 h9; closer
     · keep h14; closer
-    · keep dx19 dx20 dx25 dx26 ds10 dx40 ds34 dx24 a_s15_s11 a_s27_s23 l_x21 l_x39 h14 h16 h19; closer
+    · keep dx19 dx20 dx25 dx26 ds10 dx40 ds34 dx24 a_s15_s11 t_s23 a_s27_s23 l_x21 l_x39 h14 h19; closer
     · keep dx22 dx23 dx28 dx29 ds10 dx41 ds35 dx27 a_s16_s12 a_s29_s24 l_x21 l_x39 h14 h18 h21; closer
     · keep dx19 dx20 dx25 dx26 ds10 dx42 ds34 dx24 a_s16_s11 a_s30_s23 l_x21 l_x39 h14 h16 h22; closer
     · keep dx22 dx23 dx28 dx29 ds10 dx43 ds35 dx27 a_s15_s12 a_s28_s24 l_x21 l_x39 h14 h18 h20; closer
     · keep dx26 dx29 ds13 ds25 dx30 b_v12 h23; closer
     · keep dx26 dx29 ds14 ds26 dx31 b_v13 h24; closer
-    · keep dx19 dx20 dx25 ds10 ds13 dx30 dx40 ds34 dx24 a_s15_s11 a_s27_s23 l_x21 l_x26 l_x39 h14 h16 h19 h23; closer
+    · keep dx19 dx20 dx25 ds10 ds13 dx30 dx40 ds34 dx24 a_s15_s11 t_s23 a_s27_s23 l_x21 l_x26 l_x39 h14 h19 h23; closer
     · keep dx22 dx23 dx28 dx29 ds10 ds14 dx31 dx41 ds35 dx27 b_v13 a_s16_s12 a_s29_s24 l_x21 l_x39 h14 h18 h21 h24; closer
     · keep dx22 dx23 dx28 dx29 ds10 dx41 ds35 dx27 a_s16_s12 a_s29_s24 l_x21 l_x39 h14 h18 h21; closer
     · keep dx19 dx20 dx25 dx26 ds10 ds26 dx31 dx42 ds34 dx24 a_s16_s11 a_s30_s23 l_x21 l_x39 h14 h16 h22 h24; closer
@@ -116,11 +112,11 @@ theorem oracleCompute_iff (pre : Market) (slot : UInt64) (ix : ByteArray) (kL kS
     · keep b_x21 t_s23; closer
     · keep ; closer
     · keep dx22 dx23 ds10 dx43 dx41 b_v12 b_v13 a_s15_s12 a_s16_s12 a_s28_s24 a_s29_s24 l_x21 l_x39 h13 h15 h17; closer
-    · keep dx19 dx20 dx25 dx26 ds10 dx40 ds34 dx24 b_kL a_s15_s11 a_s27_s23 l_x21 l_x39 h13 h18 h20; closer
+    · keep dx19 dx20 dx25 ds10 dx40 ds34 dx24 b_kL b_v12 a_s15_s11 t_s23 a_s27_s23 l_x21 l_x26 l_x39 h13 h20; closer
     · keep dx22 dx23 dx28 dx29 ds10 dx43 ds35 dx27 a_s15_s12 a_s28_s24 l_x21 l_x39 h13 h17; closer
     · keep dx22 dx23 dx28 dx29 ds10 dx41 ds35 dx27 a_s16_s12 a_s29_s24 l_x21 l_x39 h13 h15; closer
-    · keep dx19 dx20 dx25 ds10 dx42 ds34 dx24 b_kS z_s16 a_s16_s11 m_s30 a_s30_s23 l_x21 l_x26 l_x39 h13 h16 h19; closer
-    · keep dx19 dx20 dx22 dx23 dx25 dx28 dx29 ds10 ds13 ds25 dx30 dx40 dx43 ds34 dx24 ds35 dx27 b_kL z_s11 a_s15_s11 a_s15_s12 m_s23 a_s27_s23 a_s28_s24 l_x21 l_x26 l_x39 h13 h17 h18 h20 h24; closer
+    · keep dx19 dx20 dx25 dx26 ds10 dx42 ds34 dx24 b_kS a_s16_s11 a_s30_s23 l_x21 l_x39 h13 h19 h23; closer
+    · keep dx19 dx20 dx22 dx23 dx25 dx28 dx29 ds10 ds13 ds25 dx30 dx40 dx43 ds34 dx24 ds35 dx27 b_kL a_s15_s11 a_s15_s12 t_s23 a_s27_s23 a_s28_s24 l_x21 l_x26 l_x39 h13 h17 h18 h20 h24; closer
     · keep dx19 dx20 dx22 dx23 dx25 dx28 dx29 ds10 ds14 ds26 dx31 dx41 dx42 ds34 dx24 ds35 dx27 b_kS a_s16_s11 a_s16_s12 a_s29_s24 t_s30 a_s30_s23 l_x21 l_x26 l_x39 h13 h15 h19 h21 h23; closer
     · keep h26; closer
 end Percolator.Core.Proofs.Flat

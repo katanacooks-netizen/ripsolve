@@ -47,12 +47,12 @@ There is one line per theorem. The output file is written only if all of them ar
 |---|---|---|
 | `ok NAME` | Proved. Lean accepted it with the three standard axioms, and percolator-lean's hygiene audit passes. | Done. The output file has your statements and complete proofs; do not compile, read or edit it again. |
 | `false NAME: PART at x = …` | `PART` fails for these inputs. | Check the inputs against the code. Either the statement lacks a condition that the program really enforces, or you found a bug. **Report a bug; do not hide it behind a new hypothesis.** |
-| `gap NAME: PART` | Neither proved nor refuted. It names the part that is missing and often the product it lacks a fact about. | See below. |
+| `gap NAME: PART` | Neither proved nor refuted. It names the part that is missing and, when it can, one fact that would be enough. | See below. |
 | `invalid statement …` | Lean rejects the statement itself. | Fix the type or name error on that line. |
 | `… UNSUPPORTED …` | The statement uses something that the tool cannot read; nothing in the file was judged. | Restate it as arithmetic or move it to another file. |
 
 On a gap, try in this order, at most three times:
-1. State the missing fact as its own theorem above, also `by ripsolve`. If it is `ok`, add it as a hypothesis of the main statement and discharge it with a one-line theorem that applies both.
+1. The answer may say `prove this first: FACT`. State that fact as its own theorem above, also `by ripsolve`, written with the program's definitions, and add it as a hypothesis of the main statement. Theorems that were `ok` are kept and cost no time again. When both are `ok`, one line that applies them gives the original statement.
 2. Split the statement so that each theorem has one claim.
 3. Stop and report the gap line. Do not switch to a long hand-written proof without saying so.
 

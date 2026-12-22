@@ -143,6 +143,7 @@ theorem quot_sum {n d e q x u v : Nat} (h : n / (d + e) = q) (hu : x * d = u) (h
     (x ≤ q → u + v ≤ n) ∧ (d + e ≠ 0 ∧ q ≤ x → n < u + v + (d + e)) := by
   have m := mul_quot (Nat.mul_add x d e) h rfl
   subst hu hv; exact ⟨m.1, m.2.2.2.2⟩
+theorem zero_factor {a b x : Nat} (h : a * b = x) : x = 0 → a = 0 ∨ b = 0 := fun z => Nat.mul_eq_zero.mp (h.trans z)
 theorem mul_const (k : Nat) {a b x : Nat} (h : a * b = x) : (k ≤ a → k * b ≤ x) ∧ (a ≤ k → x ≤ k * b) :=
   ⟨fun l => h ▸ Nat.mul_le_mul_right b l, fun l => h ▸ Nat.mul_le_mul_right b l⟩
 theorem mul_scale (k l : Nat) {a b c x y : Nat} (h : a * b = x) (g : c * b = y) : k * a ≤ l * c → k * x ≤ l * y := fun p => by

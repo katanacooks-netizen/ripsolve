@@ -40,11 +40,11 @@ theorem claimCompute_iff (lb posPnl num den pool totPnl dRes dCap cap slot : UIn
   · rintro ⟨h0, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · keep ; closer
-    · keep l_x3 h2; closer
+    · keep l_x3 h3; closer
     · keep ds3 l_x2 l_x3 h0; closer
     · keep ds3 l_x2 l_x3 h1; closer
     · keep ds3 l_x2 l_x3 h2; closer
-    · keep ds3 b_dCap' l_x2 l_x3 h8; closer
+    · keep ds3 l_x2 l_x3 h3; closer
     · keep h4; closer
     · keep ds3 ds4 b_pool l_x2 l_x3 h0 h5; closer
     · keep ds3 ds5 b_dRes l_x2 l_x3 h1 h6; closer
