@@ -68,7 +68,7 @@ On a gap, try in this order, at most three times:
 
 - **Can:** `UInt64`, `UInt8`, `Bool` and `Nat` with `+ - * / %`, min, max, comparisons, if-then-else, `∧ ∨ ¬ → ↔`, lean-svm `Scalar` computations (`.eval = .ok …`), products and rounded division.
 - **Any number of operations, in any order:** define one operation as `inductive Step : State → State → Prop`, using the program's own formulas. Prove what each operation keeps `by ripsolve`, then lift it with `Ripsolve.Flat.Runs.keep` (and `ratio_trans` for value per share). `targets/rows/InsNav.lean` is a complete example.
-- **Cannot:** find the induction itself, sums over lists, statements about account bytes or whole transactions, `∃`. For some claims with products of three or more unknowns it reports a gap; bounding the rounded quotient in a theorem of its own usually closes it.
+- **Cannot:** find the induction itself, sums over lists, statements about account bytes or whole transactions, `∃`. It multiplies known inequalities together by itself, up to small degrees. When a rounded quotient sits inside another one, it may still report a gap; bounding the inner quotient in a theorem of its own usually closes it.
 - Typical time is 3 to 15 seconds, and one to two minutes for a large computation. Runs can go side by side, also on the same file with a different `OUT`; put related theorems in one file.
 
 The other commands (`ripsolve PROGRAM feed …`) search for invariants over hand-copied rules in `programs/*.lp`. They are experimental and their answers are not Lean proofs.

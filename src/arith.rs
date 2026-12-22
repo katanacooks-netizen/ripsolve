@@ -447,6 +447,112 @@ impl<'a> Prover<'a> {
 
 enum Verdict { Script(String), False(String), Gap(String) }
 /// Statements that hold on every sample and would close the goal, at most three.
+// ------------------------------------------------------------------ products of inequalities
+type Poly = BTreeMap<Vec<String>, u128>;
+fn times(a: &Poly, b: &Poly) -> Option<Poly> {
+    let mut r = Poly::new();
+    for (m, c) in a { for (n, d) in b { let mut k = [&m[..], &n[..]].concat(); k.sort(); let e = r.entry(k).or_insert(0); *e = e.checked_add(c.checked_mul(*d)?)?; } }
+    Some(r)
+}
+/// `e` as a sum of products of names; a named product is written out, and `used` collects its name.
+fn poly(st: &[Step], e: &V, used: &mut BTreeSet<String>) -> Option<Poly> {
+    if let Some(n) = lit(e) { return Some(if n == 0 { Poly::new() } else { [(vec![], n)].into() }); }
+    if let Some(a) = atom(e) {
+        if let Some(s) = st.iter().find(|s| s.name == a && s.op == "*") { used.insert(a.into()); return times(&poly(st, &s.a, used)?, &poly(st, &s.b, used)?); }
+        return (op(e) != "bool").then(|| [(vec![a.to_string()], 1)].into());
+    }
+    let (a, b) = match op(e) { "+" | "*" => (poly(st, &e[1], used)?, poly(st, &e[2], used)?), "-" => return Some([(vec![lean(e)], 1)].into()), _ => return None };
+    if op(e) == "*" { return times(&a, &b); }
+    let mut r = a;
+    for (m, c) in b { let k = r.entry(m).or_insert(0); *k = k.checked_add(c)?; }
+    Some(r)
+}
+/// A script for `goal` from products of the known inequalities with small factors: z3 looks for a sum of them that gives the goal, or a
+/// positive multiple of it, when every monomial is a number of its own. Lean only multiplies out and adds up.
+fn products(p: &mut Prover, hl: &[String], hyps: &[V], goal: &V) -> Option<String> {
+    if !["<=", "<"].contains(&op(goal)) { return None; }
+    let mut used = BTreeSet::new();
+    let st: Vec<Step> = p.steps.iter().map(|s| Step { name: s.name.clone(), op: s.op.clone(), a: s.a.clone(), b: s.b.clone() }).collect();
+    let (l, r) = (poly(&st, &goal[1], &mut used)?, poly(&st, &goal[2], &mut used)?);
+    // what is known: smaller side, larger side, proof, named products in it
+    let mut rows: Vec<(Poly, Poly, String, BTreeSet<String>)> = vec![];
+    let mut known = |a: &V, b: &V, strict: bool, proof: String| {
+        let mut u = BTreeSet::new();
+        if let (Some(mut x), Some(y)) = (poly(&st, a, &mut u), poly(&st, b, &mut u)) { if strict { *x.entry(vec![]).or_insert(0) += 1; } if x != y { rows.push((x, y, proof, u)) } }
+    };
+    let given: Vec<(String, V)> = p.g.facts.iter().filter(|f| !opaque(&f.1[1])).cloned().chain(hyps.iter().enumerate().map(|(i, h)| (format!("h{i}"), h.clone()))).collect();
+    for (n, f) in &given { match op(f) {
+        "<=" | "<" => known(&f[1], &f[2], op(f) == "<", n.clone()),
+        "=" => { known(&f[1], &f[2], false, format!("(Nat.le_of_eq {n})")); known(&f[2], &f[1], false, format!("(Nat.le_of_eq {n}.symm)")) }
+        _ => {}
+    } }
+    let by = |p: &mut Prover, t: &str| -> Option<String> { p.core(hl, t).map(|c| format!("by keep {}; closer", p.names(&c, "h"))) };
+    // a difference is a name of its own; when nothing is cut off, it adds up again
+    let mut minus: BTreeMap<String, V> = BTreeMap::new();
+    for e in st.iter().flat_map(|s| [&s.a, &s.b]).chain([goal]).chain(given.iter().map(|g| &g.1)) { walk(e, &mut |e| if op(e) == "-" { minus.insert(lean(e), e.clone()); }) }
+    for (t, e) in &minus {
+        known(e, &e[1], false, format!("(Nat.sub_le _ _ : {t} ≤ _)"));
+        if let Some(why) = by(p, &format!("(<= {} {})", smt(&e[2]), smt(&e[1]))) {
+            let (sum, eq) = (serde_json::json!(["+", e, e[2]]), format!("Nat.sub_add_cancel (show {} ≤ {} from {why})", lean(&e[2]), lean(&e[1])));
+            known(&e[1], &sum, false, format!("(Nat.le_of_eq ({eq}).symm : _ ≤ {t} + _)"));
+            known(&sum, &e[1], false, format!("(Nat.le_of_eq ({eq}) : {t} + _ ≤ _)"));
+        }
+    }
+    for q in st.iter().filter(|q| q.op == "/") {
+        let me = serde_json::json!(["var", q.name]);
+        known(&serde_json::json!(["*", me, q.b]), &q.a, false, format!("(Ripsolve.Flat.quot_low d{})", q.name));
+        if let Some(pos) = by(p, &format!("(< 0 {})", smt(&q.b))) { known(&q.a, &serde_json::json!(["*", ["+", me, ["num", "1"]], q.b]), true, format!("(Ripsolve.Flat.quot_high d{} ({pos}))", q.name)) }
+        for (x, d) in &p.g.names.def {
+            let mut named = false;
+            walk(d, &mut |e| named |= atom(e) == Some(&q.name));
+            if named {
+                let Some(kind) = p.g.vars.get(x) else { continue };
+                let y = serde_json::json!([kind, x]);
+                for (a, b) in [(&y, &me), (&me, &y)] { let t = format!("(<= {} {})", smt(a), smt(b)); if let Some(why) = by(p, &t) { known(a, b, false, format!("(show {} ≤ {} from {why})", lean(a), lean(b))) } }
+            }
+        }
+    }
+    let mut names: Vec<String> = vec![];
+    for (a, b) in std::iter::once((&l, &r)).chain(rows.iter().map(|x| (&x.0, &x.1))) { for m in a.keys().chain(b.keys()) { for x in m { if !names.contains(x) { names.push(x.clone()) } } } }
+    names.truncate(10);
+    let show = |m: &[String]| if m.is_empty() { "1".to_string() } else { m.iter().map(|x| if p.g.vars.get(x).is_some_and(|k| k == "u64" || k == "u8") { format!("{x}.toNat") } else { x.clone() }).collect::<Vec<_>>().join(" * ") };
+    let mut factors: Vec<Vec<String>> = vec![vec![]];
+    for (i, x) in names.iter().enumerate() { factors.push(vec![x.clone()]); for y in &names[i..] { let mut m = vec![x.clone(), y.clone()]; m.sort(); factors.push(m) } }
+    let all: Vec<(usize, &Vec<String>, Poly, Poly)> = rows.iter().enumerate().flat_map(|(i, w)| factors.iter().filter_map(move |f| { let one: Poly = [(f.clone(), 1)].into(); Some((i, f, times(&w.0, &one)?, times(&w.1, &one)?)) })).collect();
+    let mut scales: Vec<(Vec<String>, String)> = vec![(vec![], String::new())];
+    for x in &names { let t = minus.get(x).map_or(format!("|{x}|"), smt);
+        if let Some(why) = by(p, &format!("(< 0 {t})")) { scales.push((vec![x.clone()], why)) } }
+    let single: Vec<_> = scales[1..].iter().take(5).cloned().collect();
+    for (i, (x, a)) in single.iter().enumerate() { for (y, b) in &single[i + 1..] { scales.push(([&x[..], &y[..]].concat(), format!("Nat.mul_pos ({a}) ({b})"))) } }
+    for (m, why) in scales {
+        let one: Poly = [(m.clone(), 1)].into();
+        let (a, b) = (times(&l, &one)?, times(&r, &one)?);
+        let deg = a.keys().chain(b.keys()).map(|k| k.len()).max()?;
+        // the opposite of the goal: the right side is smaller
+        let (small, mut large) = if op(goal) == "<=" { (times(&r, &one)?, times(&l, &one)?) } else { (b.clone(), a.clone()) };
+        large.retain(|_, c| *c != 0);
+        let mut z = Z3::new(&p.path, 4000);
+        let use_rows: Vec<usize> = (0..all.len()).filter(|i| all[*i].2.keys().chain(all[*i].3.keys()).all(|k| k.len() <= deg)).collect();
+        let mut seen: BTreeSet<Vec<String>> = small.keys().chain(large.keys()).cloned().collect();
+        for i in &use_rows { seen.extend(all[*i].2.keys().chain(all[*i].3.keys()).cloned()) }
+        let id: BTreeMap<&Vec<String>, usize> = seen.iter().enumerate().map(|(i, k)| (k, i)).collect();
+        for (k, i) in &id { z.say(&if k.is_empty() { format!("(define-fun m{i} () Real 1.0)") } else { format!("(declare-const m{i} Real)(assert (<= 0.0 m{i}))") }) }
+        let sum = |p: &Poly| format!("(+ 0.0 {})", p.iter().map(|(k, c)| format!("(* {c}.0 m{})", id[k])).collect::<Vec<_>>().join(" "));
+        z.say(&format!("(assert ({} {} {}))", if op(goal) == "<=" { "<" } else { "<=" }, sum(&small), sum(&large)));
+        for i in &use_rows { z.say(&format!("(declare-const r{i} Bool)(assert (=> r{i} (<= {} {})))", sum(&all[*i].2), sum(&all[*i].3))) }
+        let lits: Vec<String> = use_rows.iter().map(|i| format!("r{i}")).collect();
+        if z.check(&lits) != Ans::Unsat { continue; }
+        let mut core = z.core();
+        if core.len() > 24 { continue; }
+        for x in core.clone() { let less: Vec<String> = core.iter().filter(|y| **y != x).cloned().collect(); if z.check(&less) == Ans::Unsat { core = less } }
+        let mut s = String::from("·");
+        for (k, x) in core.iter().enumerate() { let (i, f, ..) = &all[x[1..].parse::<usize>().ok()?]; used.extend(rows[*i].3.iter().cloned()); s.push_str(&format!(" have k{k} := Nat.mul_le_mul_right ({}) {};", show(f), rows[*i].2)); }
+        if !m.is_empty() { s.push_str(&if op(goal) == "<=" { format!(" refine Ripsolve.Flat.scale_le ({}) ({why}) ?_;", show(&m)) } else { format!(" refine Nat.lt_of_mul_lt_mul_right (a := {}) ?_;", show(&m)) }) }
+        s.push_str(&format!(" keep {} {}; monomials", used.iter().map(|x| format!("d{x}")).collect::<Vec<_>>().join(" "), (0..core.len()).map(|k| format!("k{k}")).collect::<Vec<_>>().join(" ")));
+        return Some(s);
+    }
+    None
+}
 /// The quotients that `e` may stand for.
 fn quotients(n: &Names, e: &V, depth: usize, out: &mut Vec<(V, V)>) {
     if let Some(d) = atom(e).and_then(|a| n.def.get(a)) { if depth > 0 { quotients(n, d, depth - 1, out) } return; }
@@ -481,7 +587,7 @@ fn suggest(p: &mut Prover, hl: &[String], goal: &V, good: &[Env]) -> Vec<String>
     }
     out
 }
-fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, open: &str) -> Res<Verdict> {
+fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, open: &str, deep: bool) -> Res<Verdict> {
     let mut g = Goal::read(j)?;
     g.names.leaf = names.clone();
     let g = &g;
@@ -514,9 +620,9 @@ fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, open: &s
                 let (hy, go, arrow) = &sides[s];
                 let r = match p.core(&hl[s], &smt(&go[i])) {
                     Some(c) => Ok(format!("· keep {}; closer", p.names(&c, "h"))),
-                    None => Err(match p.refute(z3, &[&g.given[..], hy].concat(), &go[i]) {
-                        Ok(m) => Verdict::False(say(arrow, hy, &go[i], &m)),
-                        Err(why) => { let f = suggest(&mut p, &hl[s], &go[i], &goods[s]); Verdict::Gap(p.g.names.explain(format!("{arrow} {}{}", p.g.names.show(&go[i]), f.first().map_or(format!("\n  {why}"), |x| format!("\n  prove this first, it is enough and holds in every sample: {x}"))))) } }) };
+                    None => match p.refute(z3, &[&g.given[..], hy].concat(), &go[i]) {
+                        Ok(m) => Err(Verdict::False(say(arrow, hy, &go[i], &m))),
+                        Err(why) => if let Some(s) = if deep { products(&mut p, &hl[s], hy, &go[i]) } else { None } { Ok(s) } else { let f = suggest(&mut p, &hl[s], &go[i], &goods[s]); Err(Verdict::Gap(p.g.names.explain(format!("{arrow} {}{}", p.g.names.show(&go[i]), f.first().map_or(format!("\n  {why}"), |x| format!("\n  prove this first, it is enough and holds in every sample: {x}")))))) } } };
                 if r.is_err() { next.store(jobs.len(), std::sync::atomic::Ordering::Relaxed) }
                 out.push((k, r));
             }
@@ -608,12 +714,14 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
         o.push_str(&rest[..i]);
         rest = &rest[i + mark.len()..];
         let from = o.lines().count();
-        let mut v = solve(d, &z3, leaf, &cache, "flatten")?;
+        let mut v = solve(d, &z3, leaf, &cache, "flatten", false)?;
         // once more with the products multiplied out
         if let Verdict::Gap(_) = v {
             if wide.is_none() { wide = Some(flat("expand")?.unwrap_or_default()) }
-            if let Some((e, leaf)) = wide.as_ref().unwrap().get(n) { if e != d { match solve(e, &z3, leaf, &cache, "expand")? { Verdict::Gap(_) => {} w => v = w } } }
+            if let Some((e, leaf)) = wide.as_ref().unwrap().get(n) { if e != d { match solve(e, &z3, leaf, &cache, "expand", false)? { Verdict::Gap(_) => {} w => v = w } } }
         }
+        // at last with products of the known inequalities
+        if let Verdict::Gap(_) = v { match solve(d, &z3, leaf, &cache, "flatten", true)? { Verdict::Gap(_) => {} w => v = w } }
         let ms = t.elapsed().as_secs_f64();
         match v {
             Verdict::Script(s) => { o.push_str("by\n"); o.push_str(&s); say.push(format!("ok {who} {ms:.0}s")) }

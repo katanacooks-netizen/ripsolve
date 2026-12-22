@@ -160,6 +160,9 @@ theorem share_ratio {a x s b y t m n q r u v : Nat} (hm : a * x = m) (hq : m / s
     _ = a * (x * t) := Nat.mul_assoc ..
     _ ≤ a * (y * s) := Nat.mul_le_mul_left a l
     _ = a * y * s := (Nat.mul_assoc ..).symm
+theorem scale_le (m : Nat) {a b : Nat} (p : 0 < m) (h : a * m ≤ b * m) : a ≤ b := Nat.le_of_mul_le_mul_right h p
+theorem quot_low {n d q : Nat} (h : n / d = q) : q * d ≤ n := h ▸ Nat.div_mul_le_self n d
+theorem quot_high {n d q : Nat} (h : n / d = q) (p : 0 < d) : n < (q + 1) * d := h ▸ by rw [Nat.mul_comm]; exact Nat.lt_mul_div_succ n p
 /-- One operation after another. -/
 inductive Runs {σ : Type} (step : σ → σ → Prop) : σ → σ → Prop
   | refl (s : σ) : Runs step s s
@@ -452,4 +455,8 @@ elab "keep" hs:(ppSpace colGt ident)* : tactic => withMainContext do
     todo := (collectFVars {} (← instantiateMVars (← f.getType))).fvarIds.toList ++ todo
   let drop := (← getLCtx).foldl (init := #[]) fun a d => if d.isImplementationDetail || need.contains d.fvarId then a else a.push d.fvarId
   replaceMainGoal [← g.tryClearMany drop]
+/-- Inequalities between products: write every product out, then compare the monomials. -/
+elab "monomials" : tactic => do
+  for d in ← withMainContext getLCtx do if d.userName.toString.startsWith "ds" then evalTactic (← `(tactic| try subst $(mkIdent d.userName):ident))
+  evalTactic (← `(tactic| (try simp only [Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm, Nat.add_mul, Nat.mul_add, Nat.mul_one, Nat.one_mul, Nat.succ_eq_add_one] at *) <;> omega))
 end Ripsolve.Flat
