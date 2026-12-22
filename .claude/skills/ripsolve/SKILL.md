@@ -1,6 +1,6 @@
 ---
 name: ripsolve
-description: Prove Lean 4 theorems in a percolator-lean checkout without writing the proof. Use it (1) for statements about 64-bit and natural-number arithmetic (fees, shares, rounding, payouts, caps, overflow, `Scalar` computations), before trying `omega`, `grind`, `simp` or a hand-written proof; (2) for a whole operation of a program, to state and prove exactly when it succeeds and which account fields it then writes (`ExitStepIff`); (3) to check whether such a statement is false.
+description: Prove Lean 4 theorems in a percolator-lean checkout without writing the proof. Use it (1) for statements about 64-bit and natural-number arithmetic (fees, shares, rounding, payouts, caps, overflow, `Scalar` computations), before trying `omega`, `grind`, `simp` or a hand-written proof; (2) for a whole operation of a program, to state and prove exactly when it succeeds and which account fields it then writes (`ExitStepIff`); (3) to check whether such a statement is false; (4) after porting a handler to the lean-svm DSL, to prove that it equals the hand-written version, without writing that proof.
 ---
 
 # ripsolve
@@ -25,6 +25,8 @@ end Percolator.Verify.ClaimHaircut
 ```
 
 **A whole operation** (when it succeeds, what it writes) has its own form: read `OPERATIONS.md` next to this file first. Same command.
+
+**A handler ported to the DSL** (it equals the version before the port): read `PORT.md` next to this file. Its command is `port.sh`.
 
 ## Order of work
 

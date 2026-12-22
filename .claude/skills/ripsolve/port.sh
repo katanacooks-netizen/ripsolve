@@ -1,0 +1,25 @@
+#!/bin/bash
+# port.sh PROJECT REV FILE OUT.lean HANDLER..
+#   After a port to the DSL: for each HANDLER in FILE (such as Percolator/RewardModule.lean) prove `HANDLER_eq`, "the ported handler equals
+#   its text at commit REV", for every input and state. Nothing to write: the old text comes from git. PROJECT needs FILE's module compiled.
+#   OUT.lean gets the theorems that Lean accepted, as plain Lean without this tool. Exit code 0: all, 3: some, 1: none.
+set -uo pipefail
+root=$(cd "$(dirname "$(realpath "$0")")/../../.." && pwd)
+[ $# -ge 5 ] || { sed -n 2,5p "$0"; exit 2; }
+project=$(realpath "$1") rev=$2 file=$3 out=$(realpath -m "$4"); shift 4
+lib=$project/.lake/build/lib/lean; module=$(echo "${file%.lean}" | tr / .)
+[ -f "$lib/${file%.lean}.olean" ] || { echo "not compiled: lake build $module"; exit 2; }
+[ "$lib/${file%.lean}.olean" -nt "$project/$file" ] || { echo "$file is newer than its compiled module: lake build $module"; exit 2; }
+LEAN=$(cd "$project" && elan which lean) || exit 2
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+export LEAN_PATH=$tmp:$lib; for p in "$project"/.lake/packages/*/.lake/build/lib/lean; do LEAN_PATH=$LEAN_PATH:$p; done
+run() { timeout "$1" systemd-run --user --scope -q -p MemoryMax=12G nice "$LEAN" -j1 "${@:2}"; }
+run 100 -o "$tmp/PortEq.olean" "$root/lean/PortEq.lean" || exit 2
+gen() { python3 "$root/lean/port.py" "$@"; }
+gen "$project" "$rev" "$file" "$module" "$tmp" "$@" || exit 2
+for h in "$@"; do ( run "${T:-300}" "$tmp/$h.lean" > "$tmp/$h.out" 2>&1; echo $? > "$tmp/$h.rc" ) & while [ "$(jobs -rp | wc -l)" -ge 4 ]; do wait -n; done; done; wait
+python3 "$root/lean/port.py" --collect "$tmp" "$out" "$@"; code=$?
+[ $code = 1 ] && exit 1
+# the finished file alone, and only the three standard axioms
+if ! run "${T:-300}" "$tmp/check.lean" > "$tmp/final" 2>&1 || ! grep -q "depends on axioms" "$tmp/final" || tr "\n" " " < "$tmp/final" | grep -oE "axioms: \[[^]]*\]" | sed "s/axioms: \[//;s/\]//" | tr "," "\n" | tr -d " " | grep -vE "^(propext|Classical.choice|Quot.sound)?$"; then head -5 "$tmp/final"; echo "the assembled file does not compile: please report"; mv "$out" "$out.bad"; exit 1; fi
+echo "wrote $out"; exit $code
