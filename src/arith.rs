@@ -733,9 +733,24 @@ fn suggest(p: &mut Prover, hl: &[String], goal: &V, good: &[Env]) -> Vec<String>
 /// A named value that cannot be just any number, because others in the statement come from the same thing: the sums over one list.
 /// Inputs that rest on one refute nothing.
 fn tied(leaf: &str) -> bool { leaf.contains(".sum") || leaf.contains("List.length") || leaf.ends_with(".length") }
+/// State, base of the address, offset and width of a memory read.
+fn read_of(leaf: &str) -> Option<(&str, String, u64, u64)> {
+    let (at, width) = [("readU8 ", 1), ("readU16 ", 2), ("readU32 ", 4), ("readU64 ", 8)].iter().find_map(|(r, w)| leaf.rfind(&format!(".{r}")).map(|i| (i, *w)))?;
+    let address = leaf[at..].split_once(' ')?.1.trim();
+    let inner = address.strip_prefix('(').and_then(|a| a.strip_suffix(')')).unwrap_or(address);
+    let (base, off) = match inner.rsplit_once(" + ") { Some((b, o)) if o.parse::<u64>().is_ok() => (b, o.parse().unwrap()), _ => (inner, 0) };
+    Some((&leaf[..at], base.to_string(), off, width))
+}
+/// Reads that may be of the same bytes: of a state after a write, or of one state at addresses that are not visibly apart.
+fn overlap<'a>(mut leaves: impl Iterator<Item = &'a String> + Clone) -> bool {
+    let reads: Vec<_> = leaves.clone().filter_map(|l| read_of(l)).collect();
+    leaves.any(|l| l.contains(".write") || l.contains("mem :="))
+        || reads.iter().enumerate().any(|(i, a)| reads[..i].iter().any(|b| a.0 == b.0 && (a.1 != b.1 || (a.2 < b.2 + b.3 && b.2 < a.2 + a.3))))
+}
 fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, open: &str, deep: bool, workers: usize) -> Res<Verdict> {
     Ok(match solve_free(j, z3, names, cache, open, deep, workers)? {
         Verdict::False(s) if names.values().any(|l| tied(l)) => Verdict::Gap(format!("{s}\n  not decided: the tool knows nothing about how sums over one list are related, and no list may have these. If it is true, add the relation that is missing as a hypothesis or prove it first by induction.")),
+        Verdict::False(s) if overlap(names.values()) => Verdict::Gap(format!("{s}\n  not decided: these memory reads may be of the same bytes, and the tool does not relate them. If it is true, add the relation between them as a hypothesis.")),
         v => v,
     })
 }
