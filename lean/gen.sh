@@ -1,5 +1,5 @@
 #!/bin/sh
-# exp/chk.sh FILE.lean [OUT.olean]: check against the private library copy (read only); own modules go to .state/gen
+# lean/gen.sh FILE.lean [OUT.olean]: check against the private library copy (read only); own modules go to .state/gen
 cd "$(dirname "$0")/.." && mkdir -p .state/gen && export PATH="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin:$PATH" LEAN_PATH="$PWD/.state/gen:/home/ubuntu/build-tree/leafprover/.state/priv"
 s=$(date +%s.%N)
 out=$(systemd-run --user --scope -q -p MemoryMax=16G timeout ${T:-120} nice lean -j2 ${2:+-o .state/gen/$2} "$1" 2>&1); rc=$?
