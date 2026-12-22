@@ -140,7 +140,7 @@ structure State where
 def State.args (s : State) : String := s!"{s.c},\n    {s.pid}, {s.ms}, {s.sg},\n    {s.ix}"
 
 /-- Numbers as the model says; keys are equal exactly where the path or the model says so. -/
-def state (x : Ctx) (names : Names) (path : List Expr) (model : Name → Nat) : MetaM State := do
+def stateWith (addresses : Array (Expr × String)) (x : Ctx) (names : Names) (path : List Expr) (model : Name → Nat) : MetaM State := do
   let n := x.n
   let mut size := Array.replicate n 0
   let mut fields : Array (Array (Nat × String)) := Array.replicate n #[]
@@ -176,7 +176,7 @@ def state (x : Ctx) (names : Names) (path : List Expr) (model : Name → Nat) : 
   let mut key := Array.replicate n ""
   let mut pid := ""
   for c in classes, j in [0:classes.size] do
-    let who ← match c.find? (!·.hasFVar), c.findSome? x.keys.idxOf? with
+    let who ← if let some a := c.findSome? fun e => (addresses.find? (·.1 == e)).map (·.2) then pure a else match c.find? (!·.hasFVar), c.findSome? x.keys.idxOf? with
       | some k, _ => pure s!"{← ppExpr k}"
       | _, some i => pure s!"person {i + 1}"
       | _, _ => pure (if c.contains x.pid then "person 100" else s!"person {201 + j}")
@@ -195,6 +195,42 @@ def state (x : Ctx) (names : Names) (path : List Expr) (model : Name → Nat) : 
     ms := "[" ++ ", ".intercalate (each fun i => some s!"⟨{key[i]!}, {writable[i]!}⟩") ++ "]"
     sg := "[" ++ ", ".intercalate (each fun i => if signer[i]! then some key[i]! else none) ++ "]"
     ix := s!"bytesOf {ixSize} [{list args}]" }
+
+def text (e : String) (type : Expr) : TermElabM Expr := do
+  let .ok s := Parser.runParserCategory (← getEnv) `term e | throwError "text {e}"
+  let r ← elabTermEnsuringType s type
+  synthesizeSyntheticMVarsNoPostponing
+  instantiateMVars r
+
+/-- The state as Lean terms, in the order chain, accounts, signers, instruction, program id, number of accounts; and an expression at that state. -/
+def terms (x : Ctx) (s : State) : TermElabM (Array Expr) := do
+  let ms ← text s.ms (← inferType x.ms)
+  let hl ← mkExpectedTypeHint (mkApp3 (Lean.mkConst ``Nat.le_of_ble_eq_true) (mkNatLit x.n) (← mkAppM ``List.length #[ms]) rflTrue) (← mkAppM ``LE.le #[mkNatLit x.n, ← mkAppM ``List.length #[ms]])
+  return #[← text s.c (Lean.mkConst ``Chain), ms, ← text s.sg (← inferType x.sg), ← text s.ix (Lean.mkConst ``ByteArray), ← text s.pid (Lean.mkConst ``Pubkey), hl]
+def Ctx.at (x : Ctx) (real : Array Expr) (e : Expr) : Expr := e.replaceFVars #[x.c, x.ms, x.sg, x.ix, x.pid, x.hl] real
+
+unsafe def runFoundUnsafe (e : Expr) : MetaM (Option (List UInt8 × UInt8)) := do evalExpr (Option (List UInt8 × UInt8)) (← inferType e) e
+/-- Runs the search for a program address. Only to choose a state: the kernel computes it again. -/
+@[implemented_by runFoundUnsafe] opaque runFound (e : Expr) : MetaM (Option (List UInt8 × UInt8))
+
+/-- An account that must be at a program address gets the real one. Its seeds can hold other such addresses, so this is repeated. -/
+def state (x : Ctx) (names : Names) (path : List Expr) (model : Name → Nat) : TermElabM State := do
+  let found ← IO.mkRef (#[] : Array Expr)
+  for P in path ++ names.props.toList.map (·.1) do
+    P.forEach fun e => do if e.isAppOfArity ``pdaKey 2 && !e.hasLooseBVars then found.modify fun a => if a.contains e then a else a.push e
+  let mut real := #[]
+  let mut s ← stateWith real x names path model
+  for _ in [0:4] do
+    let ts ← terms x s
+    let next ← (← found.get).mapM fun e => do
+      let key ← match ← runFound (mkAppN (Lean.mkConst ``pda) ((e.getAppArgs).map (x.at ts))) with
+        | some (bytes, _) => let k := bytesToPubkey bytes; pure s!"⟨{k.w0}, {k.w1}, {k.w2}, {k.w3}⟩"
+        | none => pure "person 300"
+      return (e, key)
+    if next == real then break
+    real := next
+    s ← stateWith real x names path model
+  return s
 
 def modelOf (xs : Array (TSyntax `ident)) (vs : Array (TSyntax `num)) : Name → Nat :=
   let l := (xs.zip vs).map fun (x, v) => (x.getId, v.getNat)
@@ -216,8 +252,15 @@ elab "#state " nm:ident "[" xs:(ident " = " num),* "]" : command => Command.lift
 
 def compute (e : Expr) : MetaM Expr := do ofExceptKernelException (Kernel.whnf (← getEnv) (← getLCtx) (← instantiateMVars e))
 def truth (P : Expr) (inst : Option Expr := none) : MetaM Bool := do
-  let P ← instantiateMVars P
-  let d ← match inst with | some i => pure i | none => synthInstance (.app (Lean.mkConst ``Decidable) P)
+  let value (e : Expr) : MetaM Expr := do
+    -- program addresses are looked up, not searched by the kernel for each condition
+    let e ← Meta.transform (← instantiateMVars e) (pre := fun e => do
+      if (e.isAppOfArity ``pdaKey 2 || e.isAppOfArity ``pdaBump 2) && !e.hasLooseBVars then if let some e' ← unfoldDefinition? e then return .visit e'
+      if e.isAppOfArity ``pda 2 && !e.hasLooseBVars then return .done (toExpr (← runFound e))
+      return .continue)
+    return e
+  let d ← value (← match inst with | some i => pure i | none => do synthInstance (.app (Lean.mkConst ``Decidable) (← instantiateMVars P)))
+  let P ← value P
   let b ← compute (mkApp2 (Lean.mkConst ``Decidable.decide) P d)
   if b.isConstOf ``Bool.true then return true
   if b.isConstOf ``Bool.false then return false
@@ -245,12 +288,6 @@ partial def parts (P : Expr) : MetaM (List Expr) := do
       let some Q' ← unfoldDefinition? Q | break
       Q := Q'.headBeta
     return [P]
-def text (e : String) (type : Expr) : TermElabM Expr := do
-  let .ok s := Parser.runParserCategory (← getEnv) `term e | throwError "text {e}"
-  let r ← elabTermEnsuringType s type
-  synthesizeSyntheticMVarsNoPostponing
-  instantiateMVars r
-
 /-- The part of `P` that makes it true (or false) here, with each choice between numbers replaced by the branch taken. -/
 partial def focus (now : Expr → Expr) (P : Expr) (want : Bool) : MetaM Expr := do
   let ev (P : Expr) : MetaM Bool := do truth (← Flat.openAll {} (now P))
@@ -271,10 +308,8 @@ elab "why_from " nm:ident "[" xs:(ident " = " num),* "]" : term <= expected => d
           else if t.isConstOf ``UInt8 then toExpr (UInt8.ofNat (model n)) else toExpr (model n == 1))) ++ l.names.props.map fun (_, v, n) => (v, toExpr (model n == 1))
       if ← holds (l.stmt.replace fun e => (at_.find? (·.1 == e)).map (·.2)) then continue
       let s ← state x l.names l.path model
-      let ms ← text s.ms (← inferType x.ms)
-      let hl ← mkExpectedTypeHint (mkApp3 (Lean.mkConst ``Nat.le_of_ble_eq_true) (mkNatLit x.n) (← mkAppM ``List.length #[ms]) rflTrue) (← mkAppM ``LE.le #[mkNatLit x.n, ← mkAppM ``List.length #[ms]])
-      let real := #[← text s.c (Lean.mkConst ``Chain), ms, ← text s.sg (← inferType x.sg), ← text s.ix (Lean.mkConst ``ByteArray), ← text s.pid (Lean.mkConst ``Pubkey), hl]
-      let now (e : Expr) : Expr := e.replaceFVars (zs.extract 0 6) real
+      let real ← terms x s
+      let now := x.at real
       let known := (← fields En) ++ (← fields W)
       let who (k : Expr) : MetaM String := do
         for a in x.keys, i in [0:x.n] do if ← truth (← mkEq (now k) (now a)) then return s!"the key of account {i}"

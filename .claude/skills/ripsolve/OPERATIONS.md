@@ -6,6 +6,7 @@ Start from `steps/OracleAmmOp4.lean` (28 lines) in this repository and keep its 
 
 - `Enabled`: the accounts, rights, stored keys and numbers that the op asks for.
 - `Effect`: one `put ACCOUNT OFFSET VALUE` for each written 8-byte field, in the program's order.
+- A program address: `(pda seeds x.pid).isSome = true ∧ pdaKey seeds x.pid = x.key i`, with `seeds := u32ToLeBytes TAG ++ pubkeyToBytes (x.key 0)`; example: `steps/Address.lean`. `pda_eq` says what `pda` is.
 - `#read_handler NAME ACCOUNTS op N := MODULE.dispatch`, where `ACCOUNTS` is the number that the handler's `parseStrictN` takes.
 - The theorem, with `step_from NAME (by ripsolve)`. A file may hold several operations with shared definitions: `steps/forms/OracleAmm_twoOps.lean`.
 

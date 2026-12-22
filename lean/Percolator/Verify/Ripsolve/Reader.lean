@@ -19,7 +19,7 @@ structure Env where
   pid : Expr
   pre : Expr
   cpi : Expr
-  /-- `c ms sg ix pid n S hl`, the first arguments of every rule -/
+  /-- `c ms sg ix pid n S hl H`, the first arguments of every rule -/
   base : Array Expr
   /-- instruction bytes fixed by a premise: (byte offset, value, proof) -/
   known : List (Nat × Expr × Expr)
@@ -36,6 +36,24 @@ structure Env where
   again : Option (Nat × Expr) := none
 
 def Env.lem (e : Env) (l : Name) (xs : Array Expr) : Expr := mkAppN (mkAppN (mkConst l) e.base) xs
+/-- `At S H hl ws room t`. -/
+def Env.at_ (e : Env) (ws : Expr) (room : Nat) (t : Expr) : Expr :=
+  mkAppN (mkConst ``At) (e.base.extract 0 7 ++ #[e.cpi, e.hl, ws, mkRawNatLit room, t])
+
+/-- A known part of a stack buffer: offset, length, value, the lemma that loads it, the proof of `Cell`. -/
+structure Known where
+  off : Nat
+  len : Nat
+  val : Expr
+  lem : Name
+  pf : Expr
+/-- A stack buffer: its address (a variable), size, the proof of `Buf`, what is known of its contents, and for each older buffer the proof that it lies above. -/
+structure Buffer where
+  p : Expr
+  size : Nat
+  pf : Expr
+  cells : List Known := []
+  above : List (Expr × Expr) := []
 
 /-- What changes: the state, the writes so far (newest first), the free stack, the proof of `At`, the checks passed. -/
 structure Now where
@@ -46,6 +64,8 @@ structure Now where
   facts : List (Expr × Expr)
   /-- the newest stack buffer: address, size, cells, proof of `Stk` -/
   stk : Option (Expr × Nat × Expr × Expr) := none
+  /-- all stack buffers, newest first -/
+  bufs : List Buffer := []
 
 structure Stats where
   leaves : Nat := 0
@@ -103,10 +123,30 @@ where
 
 /-! ### Pointers -/
 
-inductive Base | data (i : Nat) | slot (k : Nat) | after | ix | program
-  deriving Repr, BEq
+inductive Base | data (i : Nat) | slot (k : Nat) | after | ix | program | stack (p : FVarId)
+  deriving BEq
 
 def monadBind : Expr := mkApp2 (mkConst ``Monad.toBind [0, 0]) (mkConst ``SolanaM) (mkConst ``LeanSVM.SolanaM.instMonad)
+
+def le (a b : Nat) : Expr := mkApp3 (mkConst ``Nat.le_of_ble_eq_true) (mkRawNatLit a) (mkRawNatLit b) rflTrue
+
+/-- The buffers after a step `m : Moved ..` that wrote `len` bytes at offset `k` of the buffer `into`, or nothing. What was overwritten is forgotten. -/
+def moved (bufs : List Buffer) (m : Expr) (into : Option (Buffer × Nat × Nat) := none) : MetaM (List Buffer) := bufs.mapM fun b => do
+  let cells ← b.cells.filterMapM fun c => show MetaM (Option Known) from do
+    let fit := le (c.off + c.len) b.size
+    let go (l : Name) (xs : Array Expr) : MetaM (Option Known) := return some { c with pf := ← mkAppM l (#[c.pf, b.pf, m, fit] ++ xs) }
+    let some (r, k, len) := into | go ``Cell.quiet #[]
+    if r.p == b.p then
+      let side (l : Name) (x y a b' : Nat) := mkApp3 (mkConst l) (mkNatLE x y) (mkNatLE a b') (if l == ``Or.inl then le x y else le a b')
+      if c.off + c.len ≤ k then go ``Cell.beside #[side ``Or.inl (c.off + c.len) k (k + len) c.off]
+      else if k + len ≤ c.off then go ``Cell.beside #[side ``Or.inr (c.off + c.len) k (k + len) c.off]
+      else return none
+    else match r.above.lookup b.p, b.above.lookup r.p with
+      | some h, _ => go ``Cell.above #[h, le (k + len) r.size]
+      | _, some h => go ``Cell.below #[h]
+      | _, _ => return none
+  return { b with cells, pf := ← mkAppM ``Buf.keep #[b.pf, m] }
+where mkNatLE (a b : Nat) : Expr := mkApp4 (mkConst ``LE.le [0]) (mkConst ``Nat) (mkConst ``instLENat) (mkRawNatLit a) (mkRawNatLit b)
 
 def fin (i : Nat) : M Expr := do
   match (← read).n with
@@ -122,12 +162,14 @@ partial def baseExpr (b : Base) : M Expr := do
   | .slot k => mkAppM ``TxSlotBundle.slotPtr #[← mkAppM ``HandlerContract.StrictInput.Prefix.slots #[S], mkNatLit k]
   | .after => mkAppM ``afterAccsPtr #[mkConst ``ACC_MEM_LO, ← mkAppM ``TxSlotBundle.specs #[← mkAppM ``HandlerContract.StrictInput.Prefix.slots #[S]]]
   | .ix => mkAppM ``HAdd.hAdd #[← baseExpr .after, u64 8]
+  | .stack p => return .fvar p
   | .program => mkAppM ``TxSlotBundle.progIdPtr #[← mkAppM ``HandlerContract.StrictInput.Prefix.slots #[S]]
 
 /-- `p = base + offset`, with the offset term, its number if it is fixed, and the proof. -/
 partial def ptrRaw (p : Expr) : M (Base × Expr × Expr) := do
   let p := p.consumeMData
   let whole (b : Base) : M (Base × Expr × Expr) := return (b, u64 0, ← mkAppM ``off0 #[p])
+  if let .fvar x := p then if (← x.getUserName) == `buf then return ← whole (.stack x)
   match p.getAppFnArgs with
   | (``TxSlotBundle.slotPtr, as) =>
     let some k ← lit? as.back! | refuse "account number" p
@@ -305,22 +347,48 @@ partial def key (now : Now) (p : Expr) : M (Expr × Expr) := do
     if let some p' ← unfoldDefinition? p then return ← key now (← clean (← whnfCore p'))
   let slotOf (s : Expr) : M Expr := do
     let (.slot k, o, _) ← ptr s | refuse "key" p
-    unless (← lit? o) == some 0 && k < e.n do refuse "key" p
+    unless (← lit? o) == some 0 do refuse "key" p
+    unless k < e.n do refuse "account beyond the given account count" p
     fin k
   let val (h : Expr) : M (Expr × Expr) := do return ((← instantiateMVars (← inferType h)).appArg!, h)
   match p.getAppFnArgs with
   | (``AccountView.keyPtr, #[s]) => val (← mkAppM ``key_account #[now.h, ← slotOf s])
   | (``AccountView.ownerPtr, #[s]) => val (← mkAppM ``key_owner #[now.h, ← slotOf s])
   | _ => match ← ptr p with
+    | (.stack x, o, hp) =>
+      let some k ← lit? o | refuse "computed offset" p
+      let some c := (now.bufs.find? (·.p == .fvar x)).bind (·.cells.find? fun c => c.off == k && c.lem == ``cell_key) | refuse "key read from a stack buffer that does not hold one there" p
+      return (c.val, ← mkAppM ``cell_key #[c.pf, hp, rflNat k])
     | (.program, _, _) => val (← mkAppM ``key_program #[now.h])
     | (.data i, o, hp) =>
       let some k ← lit? o | refuse "computed offset" p
       let (iE, d, size) ← acct i
       let fit ← fits now (k + 32) size p
       let (v, hv) ← back ``byteArrayReadPubkey d iE i k fit now.ws
-      return (v, ← mkAppOptM ``raw_key ((Array.replicate 11 none).push (some now.h) ++ #[some iE, none, some o, some (mkRawNatLit k), some hp, some (rflNat k), none, some fit, some hv]))
+      return (v, ← mkAppOptM ``raw_key ((Array.replicate 12 none).push (some now.h) ++ #[some iE, none, some o, some (mkRawNatLit k), some hp, some (rflNat k), none, some fit, some hv]))
     | _ => refuse "key" p
 
+
+/-- Where a key is copied from: the proof of `High`, and for a target that of `Away`. -/
+def source (now : Now) (q : Expr) : M (Expr × (Expr → Nat → M Expr)) := do
+  let e ← read
+  let (b, o, hp) ← ptr q
+  let some k ← lit? o | refuse "computed offset" q
+  match b with
+  | .slot j =>
+    let jE ← fin j
+    unless k + 32 ≤ 88 do refuse "source of a key copy" q
+    return (← mkAppM ``high_slot #[e.S, e.hl, o, rflNat k, jE, hp, le (k + 32) 88], fun i k' => do mkAppM ``away_slot #[e.S, e.hl, o, rflNat k, i, jE, mkRawNatLit k', hp, le (k + 32) 88])
+  | .data j =>
+    let (jE, _, size) ← acct j
+    let fit ← fits now (k + 32) size q
+    return (← mkAppM ``high_data #[e.S, e.hl, o, rflNat k, jE, hp, fit], fun i k' => do
+      let off ← mkDecideProof (mkOr (← mkAppM ``Ne #[i, jE]) (mkOr (← mkAppM ``LE.le #[mkRawNatLit (k' + 32), mkRawNatLit k]) (← mkAppM ``LE.le #[mkRawNatLit (k + 32), mkRawNatLit k'])))
+      mkAppM ``away_data #[e.S, e.hl, o, rflNat k, i, jE, mkRawNatLit k', hp, fit, off])
+  | .ix | .program =>
+    let r ← if b == .program then mkAppM ``prog_at #[e.S] else mkAppM ``ix_at #[e.S, o, rflNat k, hp, ← fits now (k + 32) (← mkAppM ``ByteArray.size #[e.ix]) q]
+    return (← mkAppM ``And.left #[r], fun i k' => do mkAppM ``after_all #[e.S, e.hl, i, ← mkAppM ``And.right #[r], mkRawNatLit k'])
+  | _ => refuse "source of a key copy" q
 
 /-- The rule for a primitive, if it has one. -/
 def rule (now : Now) (m : Expr) : M (Option Step) := do
@@ -346,12 +414,17 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
       return ← okVal (← mkAppM ``ix_len #[e.cpi, e.S])
     let some k ← lit? o | refuse "computed offset" m
     match b with
+    | .stack x =>
+      let some c := (now.bufs.find? (·.p == .fvar x)).bind (·.cells.find? fun c => c.off == k && c.len == w) | refuse "read from a stack buffer where nothing of this width was stored" m
+      okVal (← mkAppM c.lem #[c.pf, hp, rflNat k])
     | .slot i =>
       if w == 1 && k == 0 && (e.again.map (·.1)) == some i then
         start
         return ← okVal (← mkAppOptM ``again_raw #[none, none, none, none, none, none, e.S, e.cpi, mkNatLit i, p, o, hp, rflNat 0])
       let l ← match w, k with
-        | 1, 0 => pure ``rd_marker | 8, 8 => pure ``key_w0 | 8, 16 => pure ``key_w1 | 8, 24 => pure ``key_w2 | 8, 32 => pure ``key_w3
+        | 1, 0 => pure ``rd_marker | 1, 1 => pure ``hdr_signer | 1, 2 => pure ``hdr_writable | 1, 3 => pure ``hdr_executable
+        | 8, 40 => pure ``hdr_owner0 | 8, 48 => pure ``hdr_owner1 | 8, 56 => pure ``hdr_owner2 | 8, 64 => pure ``hdr_owner3
+        | 8, 72 => pure ``hdr_lamports | 8, 80 => pure ``hdr_size | 8, 8 => pure ``key_w0 | 8, 16 => pure ``key_w1 | 8, 24 => pure ``key_w2 | 8, 32 => pure ``key_w3
         | _, _ => refuse "header field" m
       unless i < e.n do refuse "account beyond the given account count" m
       okVal (← mkAppM l #[now.h, ← fin i, hp, rflNat k])
@@ -359,7 +432,7 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
       let (iE, d, size) ← acct i
       let fit ← fits now (k + w) size m
       let (v, hv) ← back f d iE i k fit now.ws
-      return some (.val v (← mkAppOptM raw ((Array.replicate 11 none).push (some now.h) ++
+      return some (.val v (← mkAppOptM raw ((Array.replicate 12 none).push (some now.h) ++
         #[some iE, none, some o, some (mkRawNatLit k), some hp, some (rflNat k), none, some fit, some hv])))
     | .ix =>
       let some rawIx := rawIx | refuse "instruction data of this width" m
@@ -368,7 +441,7 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
       let (v, hv) ← match (if w == 1 then e.known.lookup k else none) with
         | some (v, h) => pure (v, h)
         | none => pure (v, ← mkEqRefl v)
-      return some (.val v (← mkAppOptM rawIx ((Array.replicate 11 none).push (some now.h) ++
+      return some (.val v (← mkAppOptM rawIx ((Array.replicate 12 none).push (some now.h) ++
         #[none, some o, some (mkRawNatLit k), some hp, some (rflNat k), none, some fit, some hv])))
     | _ => refuse "load address" m
   let target (w : Nat) (p : Expr) : M (Nat × Expr × Expr × Expr × Expr × Expr × Expr) := do
@@ -387,7 +460,7 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
     return some (.eff (mkConst ``Unit.unit) (ty.getAppArgs[ty.getAppNumArgs - 2]!) now.room r)
   let store (w : Nat) (p v : Expr) (l : Name) : M (Option Step) := do
     let (k, iE, o, hp, wr, own, fit) ← target w p
-    wrote (← mkAppOptM l ((Array.replicate 11 none).push (some now.h) ++
+    wrote (← mkAppOptM l ((Array.replicate 12 none).push (some now.h) ++
       #[some iE, none, some o, some (mkRawNatLit k), some hp, some (rflNat k), some wr, some own, some v, some fit]))
   match m.getAppFnArgs with
   | (``SolanaM.require, #[b, er]) =>
@@ -429,9 +502,9 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
   | (``rawStoreU64, #[p, v]) => store 8 p v ``raw_st64
   | (``pubkeyCopy, #[p, q]) =>
     let (k, iE, o, hp, wr, own, fit) ← target 32 p
-    let (``AccountView.keyPtr, #[s]) := q.getAppFnArgs | refuse "source of a key copy" m
-    wrote (← mkAppOptM ``raw_copy ((Array.replicate 11 none).push (some now.h) ++
-      #[some iE, some (← slotIn s), none, some o, some (mkRawNatLit k), some hp, some (rflNat k), some wr, some own, some fit]))
+    let (_, hv) ← key now q
+    let (high, away) ← source now q
+    wrote (← mkAppM ``raw_copy #[now.h, iE, hp, rflNat k, wr, own, fit, hv, ← mkAppM ``And.right #[high], ← away iE k])
   | (``CPI.zeroWords, #[p, r, cnt]) =>
     let some words ← lit? cnt | refuse "computed length" m
     let some r' ← lit? r | refuse "computed offset" m
@@ -440,8 +513,8 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
     let (.data _, o', _) ← ptr p | refuse "store address" m
     let some off ← lit? o' | refuse "computed offset" m
     unless off == 0 do refuse "zeroWords away from the start of the data" m
-    let nw ← pure <| e.lem ``no_wrap #[iE, r, cnt, mkApp3 (mkConst ``Nat.le_of_ble_eq_true) (mkRawNatLit (r' + words * 8)) (mkRawNatLit 10240) rflTrue]
-    wrote (← mkAppOptM ``raw_zero ((Array.replicate 11 none).push (some now.h) ++
+    let nw ← pure <| mkAppN (mkConst ``no_wrap) <| e.base.pop ++ #[iE, r, cnt, mkApp3 (mkConst ``Nat.le_of_ble_eq_true) (mkRawNatLit (r' + words * 8)) (mkRawNatLit 10240) rflTrue]
+    wrote (← mkAppOptM ``raw_zero ((Array.replicate 12 none).push (some now.h) ++
       #[some iE, some p, some o, some r, some cnt, some (mkRawNatLit k), some z, some hp, some (rflNat k), some wr, some own, some nw, some (rflNat (words * 8)), some fit]))
   | (``Math.mulDiv64, #[a, b, d]) =>
     let r ← mkAppOptM ``mulDiv_if #[now.t, a, b, d]
@@ -535,13 +608,13 @@ partial def pureVal (now : Now) (m : Expr) : M (Option (Expr × Expr)) := do
     | some _ => return none
     | none => pureVal now (← openDef m)
 
-/-- Runs `m` in state `now.t`; gives the tree and the proof of `Sim S hl (m t) tree`. -/
+/-- Runs `m` in state `now.t`; gives the tree and the proof of `Sim S H hl (m t) tree`. -/
 partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
   let e ← read
   let m ← clean m (zeta := false)
   modify fun s => { s with steps := s.steps + 1 }
   if (← IO.getEnv "ANYLEAN_TRACE").isSome then trace s!"{(← ppExpr m).pretty.take 160}"
-  let sim (T : Expr) : Expr := e.lem ``Sim #[mkApp m now.t, T]
+  let sim (T : Expr) : Expr := mkAppN (mkConst ``Sim) (e.base.extract 0 7 ++ #[e.cpi, e.hl, mkApp m now.t, T])
   let hint (T p : Expr) : M (Expr × Expr) := do
     let ty := sim T
     if (← IO.getEnv "ANYLEAN_CHECK").isSome then
@@ -558,7 +631,7 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
   -- only inside a do-block: elsewhere the pointer may occur in a proof, whose type would no longer fit
   if let some f ← (if m.isAppOf ``Bind.bind then first? m else pure none) then
     let (T, p) ← run now (f.beta #[rule.mkSlot e 0])
-    return ← hint T (← mkAppOptM ``run_congr #[none, none, none, none, none, none, e.S, e.hl, now.t, none, none, none, ← mkAppM ``first_ptr #[e.S], f, none, p])
+    return ← hint T (← mkAppOptM ``run_congr #[none, none, none, none, none, none, e.S, e.hl, e.cpi, now.t, none, none, none, ← mkAppM ``first_ptr #[e.S], f, none, p])
   if let .letE _ _ J body _ := m then
     -- a join point `J`: one path if both sides only pick its argument, else one path per side
     if let some (v, r) ← (try joined now J body catch x => do trace s!"no join: {← x.toMessageData.toString}"; pure none) then
@@ -575,8 +648,8 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
     leaf
     hint (err er) (e.lem ``fails #[now.t, er])
   | (``ite, #[_, D, i, a, b]) =>
-    branch now D (fun hb T => do hint T.1 (← mkAppOptM ``run_eq #[none, none, none, none, none, none, e.S, e.hl, now.t, none, none, none, ← mkAppOptM ``ite_pick #[none, D, i, a, b, hb], T.2]))
-      (fun hb T => do hint T.1 (← mkAppOptM ``run_eq #[none, none, none, none, none, none, e.S, e.hl, now.t, none, none, none, ← mkAppOptM ``ite_skip #[none, D, i, a, b, hb], T.2]))
+    branch now D (fun hb T => do hint T.1 (← mkAppOptM ``run_eq #[none, none, none, none, none, none, e.S, e.hl, e.cpi, now.t, none, none, none, ← mkAppOptM ``ite_pick #[none, D, i, a, b, hb], T.2]))
+      (fun hb T => do hint T.1 (← mkAppOptM ``run_eq #[none, none, none, none, none, none, e.S, e.hl, e.cpi, now.t, none, none, none, ← mkAppOptM ``ite_skip #[none, D, i, a, b, hb], T.2]))
       a b fun C ic hb T k T' k' => do
         let R ← mkAppOptM ``ite #[none, C, ic, T, T']
         hint R (e.lem ``split_if #[now.t, T, T', C, ic, D, i, a, b, hb, k, k'])
@@ -600,7 +673,7 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
       let via (l : Name) (hb : Expr) (T : Expr × Expr) : M (Expr × Expr) := do
         let fn ← withLocalDeclD `q (← inferType q) fun z => do mkLambdaFVars #[z] (← mkBind z f)
         let _ := ty
-        hint T.1 (← mkAppOptM ``run_congr #[none, none, none, none, none, none, e.S, e.hl, now.t, none, none, none, ← mkAppOptM l #[none, D, i, a, b, hb], fn, none, T.2])
+        hint T.1 (← mkAppOptM ``run_congr #[none, none, none, none, none, none, e.S, e.hl, e.cpi, now.t, none, none, none, ← mkAppOptM l #[none, D, i, a, b, hb], fn, none, T.2])
       branch now D (via ``ite_pick) (via ``ite_skip) (← mkBind a f) (← mkBind b f) fun C ic hb T k T' k' => do
         let R ← mkAppOptM ``ite #[none, C, ic, T, T']
         hint R (e.lem ``split_bind #[now.t, α, f, T, T', C, ic, D, i, a, b, hb, k, k'])
@@ -609,34 +682,64 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
       let s := (raw + 7) / 8 * 8
       unless s + 1 ≤ now.room do refuse "stack" q
       let room' := now.room - s
-      withLocalDeclD `p (mkConst ``LeanSVM.Ptr) fun p' => withLocalDeclD `t (mkConst ``SvmState) fun t' => do
-        withLocalDeclD `h (e.lem ``At #[now.ws, mkRawNatLit room', t']) fun h' => do
+      withLocalDeclD `buf (mkConst ``LeanSVM.Ptr) fun p' => withLocalDeclD `t (mkConst ``SvmState) fun t' => do
+        withLocalDeclD `h (e.at_ now.ws room' t') fun h' => do
           let cells ← mkAppOptM ``List.nil #[← mkAppM ``Prod #[mkConst ``Nat, mkConst ``UInt64]]
           withLocalDeclD `b (← mkAppM ``Stk #[t', p', mkRawNatLit s, cells]) fun b' => do
-            let (T, p) ← run { now with t := t', room := room', h := h', stk := some (p', s, cells, b') } (f.beta #[p'])
-            let k ← mkLambdaFVars #[p', t', h', b'] p
+            withLocalDeclD `u (← mkAppM ``Buf #[t', p', mkRawNatLit s]) fun u => do
+            withLocalDeclD `m (← mkAppM ``Moved #[mkRawNatLit 0, mkRawNatLit 0, now.t, t']) fun mv => do
+            let atTop ← mkEq (← mkAppM ``HAdd.hAdd #[← mkAppM ``UInt64.toNat #[p'], mkRawNatLit s]) (← mkAppM ``UInt64.toNat #[← mkAppM ``SvmState.stackSp #[now.t]])
+            withLocalDeclD `q atTop fun q' => do
+            let above ← now.bufs.mapM fun b => return (b.p, ← mkAppM ``newer #[q', b.pf])
+            let bufs := { p := p', size := s, pf := u, above } :: (← moved now.bufs mv)
+            let (T, p) ← run { now with t := t', room := room', h := h', stk := some (p', s, cells, b'), bufs } (f.beta #[p'])
+            if T.containsFVar p'.fvarId! then refuse "the outcome depends on a stack address" q
+            let k ← mkLambdaFVars #[p', t', h', b', u, mv, q'] p
             hint T (e.lem ``bind_alloc #[now.ws, mkRawNatLit now.room, now.t, T, f, now.h, sz, mkRawNatLit s, mkRawNatLit room',
               rflNat s, mkApp3 (mkConst ``Nat.le_of_ble_eq_true) (mkRawNatLit (s + 1)) (mkRawNatLit now.room) rflTrue, rflNat 0, rflNat room', k])
     | _ =>
-      if let some (p₀, size, cells, b) := now.stk then
-        if let (``rawStoreU64, #[q', v]) := q.getAppFnArgs then
-          if let some (o, hp) ← onStack p₀ q' then
-            let some k ← lit? o | refuse "computed offset" q
-            unless k + 8 ≤ size do refuse "store outside the stack buffer" q
-            return ← withLocalDeclD `t (mkConst ``SvmState) fun t' => do
-              withLocalDeclD `h (e.lem ``At #[now.ws, mkRawNatLit now.room, t']) fun h' => do
-                let cells' ← mkAppM ``List.cons #[← mkAppM ``Prod.mk #[mkRawNatLit k, v], cells]
-                withLocalDeclD `b (← mkAppM ``Stk #[t', p₀, mkRawNatLit size, cells']) fun b' => do
-                  let (T, p) ← run { now with t := t', h := h', stk := some (p₀, size, cells', b') } (f.beta #[mkConst ``Unit.unit])
-                  let c ← mkLambdaFVars #[t', h', b'] p
-                  hint T (e.lem ``bind_push #[now.ws, mkRawNatLit now.room, now.t, T, f, now.h, p₀, q', o, mkRawNatLit size, cells, b, v,
-                    mkRawNatLit k, hp, rflNat k, mkApp3 (mkConst ``Nat.le_of_ble_eq_true) (mkRawNatLit (k + 8)) (mkRawNatLit size) rflTrue, rflTrue, c])
+      let st? := match q.getAppFnArgs with
+        | (``rawStoreU8, #[q', v]) => some (q', v, 1, ``puts_8, ``cell_8)
+        | (``rawStoreU32, #[q', v]) => some (q', v, 4, ``puts_32, ``cell_32)
+        | (``rawStoreU64, #[q', v]) => some (q', v, 8, ``puts_64, ``cell_64)
+        | (``pubkeyCopy, #[q', v]) => some (q', v, 32, ``puts_key, ``cell_key)
+        | _ => none
+      if let some (q', v, w, l, cl) := st? then
+        if let some (.stack x, o, hp) ← (try some <$> ptr q' catch _ => pure none) then
+          let some k ← lit? o | refuse "computed offset" q
+          let some b := now.bufs.find? (·.p == .fvar x) | refuse "store to the stack" q
+          unless k + w ≤ b.size do refuse "store outside the stack buffer" q
+          let (v, r) ← if l == ``puts_key then do
+              let (val, hv) ← key now v
+              pure (val, ← mkAppM l #[now.h, b.pf, hp, rflNat k, hv, (← source now v).1, le (k + w) b.size])
+            else pure (v, ← mkAppM l #[now.h, b.pf, hp, rflNat k, v, le (k + w) b.size])
+          let bytes := (← instantiateMVars (← inferType r)).appArg!
+          -- the newest buffer is also kept as a list of words, for a call that the reader does not enter
+          let list ← match now.stk with
+            | some (p₀, size, cells, sp) => if p₀ == b.p && w == 8 && !(b.cells.any fun c => c.off < k + w && k < c.off + c.len) then pure (some (size, cells, sp)) else pure none
+            | none => pure none
+          return ← withLocalDeclD `t (mkConst ``SvmState) fun t' => do
+            withLocalDeclD `h (e.at_ now.ws now.room t') fun h' => do
+            withLocalDeclD `c (← mkAppM ``Cell #[t', b.p, mkRawNatLit k, bytes]) fun c => do
+            let start ← mkAppM ``HAdd.hAdd #[← mkAppM ``UInt64.toNat #[b.p], mkRawNatLit k]
+            withLocalDeclD `m (← mkAppM ``Moved #[start, mkRawNatLit w, now.t, t']) fun mv => do
+            let bufs := (← moved now.bufs mv (some (b, k, w))).map fun b' => if b'.p == b.p then { b' with cells := { off := k, len := w, val := v, lem := cl, pf := c } :: b'.cells } else b'
+            let now' := { now with t := t', h := h', bufs, stk := none }
+            let next := f.beta #[mkConst ``Unit.unit]
+            if let some (size, cells, sp) := list then
+              let cells' ← mkAppM ``List.cons #[← mkAppM ``Prod.mk #[mkRawNatLit k, v], cells]
+              withLocalDeclD `b (← mkAppM ``Stk #[t', b.p, mkRawNatLit size, cells']) fun sp' => do
+                let (T, p) ← run { now' with stk := some (b.p, size, cells', sp') } next
+                hint T (← mkAppOptM ``bind_push ((e.base ++ #[now.ws, mkRawNatLit now.room, now.t, T, f, b.p, q', o, mkRawNatLit size, cells, sp, v, mkRawNatLit k, hp, rflNat k, r, le (k + w) b.size, rflTrue, ← mkLambdaFVars #[t', h', c, mv, sp'] p]).map some))
+            else
+              let (T, p) ← run now' next
+              hint T (← mkAppOptM ``bind_puts ((e.base ++ #[now.ws, mkRawNatLit now.room, now.t, mkConst ``Unit, q, f, T, mkConst ``Unit.unit, b.p, mkRawNatLit k, bytes, r, ← mkLambdaFVars #[t', h', c, mv] p]).map some))
       if let some (j, a) := e.again then if let (``AccountView.requireNonDup, #[s, er]) := q.getAppFnArgs then
         let (b, o, _) ← ptr s
         if b == .slot j && (← lit? o) == some 0 then
           unless ← withReducible (isDefEq now.t e.pre) do refuse "account parsing after the state changed" m
           leaf
-          return ← hint (err er) (← mkAppOptM ``again_no #[none, none, none, none, none, none, e.S, e.cpi, none, a, f, e.hl, er])
+          return ← hint (err er) (← mkAppOptM ``again_no #[some e.cpi, none, none, none, none, none, none, e.S, e.cpi, none, a, f, e.hl, er])
       if let .const g _ := q.getAppFn then if e.stops.contains g then
         let some (p₀, _, _, b) := now.stk | refuse "call without a stack buffer" q
         leaf
@@ -646,13 +749,91 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
         let T ← mkAppOptM ``Res.call #[nE, now.ws, cells, k]
         unless 2048 ≤ now.room do refuse "less than 2048 bytes of stack left at the call" m
         return ← hint T (e.lem ``stops #[now.ws, mkRawNatLit now.room, now.t, k, p₀, mkRawNatLit now.stk.get!.2.1, cells, now.h, b, mkApp3 (mkConst ``Nat.le_of_ble_eq_true) (mkRawNatLit 2048) (mkRawNatLit now.room) rflTrue])
+      if let (``sysTryFindProgramAddress, #[table, cnt, prog, out, bump]) := q.getAppFnArgs then
+        let some number ← lit? cnt | refuse "computed number of seeds" q
+        unless number < 16 do refuse "number of seeds" q
+        let cell (p : Expr) (len : Nat) : M (Option (Buffer × Known × Expr)) := do
+          let (.stack x, o, hp) ← ptr p | return none
+          let some b := now.bufs.find? (·.p == .fvar x) | return none
+          let some k ← lit? o | return none
+          let some c := b.cells.find? fun c => c.off == k && c.len == len | return none
+          return some (b, c, hp)
+        -- one seed: `Seed t addr len bytes`
+        let seed (a : Expr) (l : Nat) : M Expr := do
+          if l == 0 then return ← mkAppOptM ``seed_none #[now.t, a]
+          let nz ← nonzero now a l
+          if let some (_, c, hp) ← cell a l then return ← mkAppM ``seed_cell #[c.pf, hp, rflNat c.off, le l 32, nz]
+          match l with
+          | 32 => mkAppM ``seed_key #[(← key now a).2, nz]
+          | 8 =>
+            let some (.val _ r) ← rule now (← mkAppM ``rawLoadU64 #[a]) | refuse "seed" a
+            mkAppM ``seed_64 #[r, nz]
+          | _ => refuse "seed of this length" a
+        let (.stack x, o, hp) ← ptr table | refuse "seed table" q
+        let some k₀ ← lit? o | refuse "computed offset" q
+        let some b := now.bufs.find? (·.p == .fvar x) | refuse "seed table" q
+        let mut pf ← mkAppOptM ``seeds_nil #[now.t, some (← mkAppM ``HAdd.hAdd #[b.p, ← mkAppM ``UInt64.ofNat #[mkRawNatLit (k₀ + 16 * number)]])]
+        for i in (List.range number).reverse do
+          let k := k₀ + 16 * i
+          let some a := b.cells.find? fun c => c.off == k && c.lem == ``cell_64 | refuse "seed table" q
+          let some l := b.cells.find? fun c => c.off == k + 8 && c.lem == ``cell_64 | refuse "seed table" q
+          let some len ← lit? l.val | refuse "computed seed length" q
+          let sd ← seed a.val len
+          pf ← mkAppM ``seeds_cons #[b.pf, a.pf, l.pf, le (k + 16) b.size, rflNat len, sd, pf]
+        -- the seeds as `a ++ b ++ c`
+        let rec flat (e : Expr) : List Expr := match e.getAppFnArgs with
+          | (``HAppend.hAppend, #[_, _, _, _, a, b]) => if a.isAppOf ``List.nil then flat b else a :: flat b
+          | _ => []
+        let raw := (← instantiateMVars (← inferType pf)).appArg!.appArg!
+        if let some (hd :: tl) := some (flat raw) then
+          let seeds ← tl.foldlM (fun a b => mkAppM ``HAppend.hAppend #[a, b]) hd
+          let g ← mkFreshExprMVar (← mkEq raw seeds)
+          let ctx ← Simp.mkContext (simpTheorems := #[← [``List.append_assoc, ``List.append_nil].foldlM (fun (s : SimpTheorems) n => s.addConst n) {}])
+          let (left, _) ← simpTarget g.mvarId! ctx
+          if let some g := left then g.refl
+          pf ← mkAppM ``seeds_as #[pf, ← instantiateMVars g]
+        let (.stack y, oa, hoa) ← ptr out | refuse "address of the result" q
+        let (.stack z, ob, hob) ← ptr bump | refuse "address of the result" q
+        let some ka ← lit? oa | refuse "computed offset" q
+        let some kb ← lit? ob | refuse "computed offset" q
+        let some ba := now.bufs.find? (·.p == .fvar y) | refuse "address of the result" q
+        unless y == z && x == y && (kb + 1 ≤ ka || ka + 32 ≤ kb) && ka + 32 ≤ b.size && kb + 1 ≤ b.size do refuse "addresses of the result" q
+        let (.program, _, hprog) ← ptr prog | refuse "address for another program" q
+        let apart ← mkDecideProof (← mkAppM ``Or #[← mkAppM ``LE.le #[mkRawNatLit (kb + 1), mkRawNatLit ka], ← mkAppM ``LE.le #[mkRawNatLit (ka + 32), mkRawNatLit kb]])
+        let r ← mkAppM ``pda_step #[table, cnt, prog, out, bump, now.h, ba.pf, pf, hp, rflNat k₀, rflTrue, hprog, hoa, rflNat ka, hob, rflNat kb, le (ka + 32) b.size, le (kb + 1) b.size, apart]
+        -- `r : Pda S H hl q t ws room p ka kb seeds`
+        let as := (← instantiateMVars (← inferType r)).getAppArgs
+        let seeds := as.back!
+        let found ← mkAppM ``pda #[seeds, e.pid]
+        let C ← mkEq (← mkAppM ``Option.isSome #[found]) (mkConst ``Bool.true)
+        let addr ← mkAppM ``pdaKey #[seeds, e.pid]
+        let bmp ← mkAppM ``pdaBump #[seeds, e.pid]
+        let (T', k') ← withLocalDeclD `hc (mkApp (mkConst ``Not) C) fun hc => do
+          let (T, p) ← run { now with facts := (mkApp (mkConst ``Not) C, hc) :: now.facts } (f.beta #[u64 1])
+          return (T, ← mkLambdaFVars #[hc] p)
+        let (T, k) ← withLocalDeclD `hc C fun hc => withLocalDeclD `t₁ (mkConst ``SvmState) fun t₁ => withLocalDeclD `t (mkConst ``SvmState) fun t' => do
+          withLocalDeclD `h (e.at_ now.ws now.room t') fun h' => do
+          let at_ (k : Nat) : MetaM Expr := do mkAppM ``HAdd.hAdd #[← mkAppM ``UInt64.toNat #[b.p], mkRawNatLit k]
+          withLocalDeclD `m (← mkAppM ``Moved #[← at_ kb, mkRawNatLit 1, now.t, t₁]) fun m₁ => do
+          withLocalDeclD `m (← mkAppM ``Moved #[← at_ ka, mkRawNatLit 32, t₁, t']) fun m₂ => do
+          let kbytes ← mkAppM ``pubkeyToBytes #[addr]
+          let bbytes ← mkAppM ``List.cons #[bmp, ← mkAppOptM ``List.nil #[mkConst ``UInt8]]
+          withLocalDeclD `c (← mkAppM ``Cell #[t', b.p, mkRawNatLit ka, kbytes]) fun ca => do
+          withLocalDeclD `c (← mkAppM ``Cell #[t', b.p, mkRawNatLit kb, bbytes]) fun cb => do
+          let bufs ← moved (← moved now.bufs m₁ (some (b, kb, 1))) m₂ (some (b, ka, 32))
+          let bufs := bufs.map fun b' => if b'.p == b.p then { b' with cells := ⟨ka, 32, addr, ``cell_key, ca⟩ :: ⟨kb, 1, bmp, ``cell_8, cb⟩ :: b'.cells } else b'
+          let (T, p) ← run { now with t := t', h := h', bufs, stk := none, facts := (C, hc) :: now.facts } (f.beta #[u64 0])
+          return (T, ← mkLambdaFVars #[hc, t₁, t', h', m₁, m₂, ca, cb] p)
+        let ic ← synthInstance (mkApp (mkConst ``Decidable) C)
+        let R ← mkAppOptM ``ite #[none, C, ic, T, T']
+        return ← hint R (e.lem ``bind_pda #[now.ws, mkRawNatLit now.room, now.t, T, q, f, b.p, mkRawNatLit ka, mkRawNatLit kb, seeds, T', r, k, k'])
       match ← ruleOr now q with
       | some (.val v r) =>
         let (T, p) ← run now (f.beta #[v])
         hint T (e.lem ``bind_val #[now.t, α, q, f, T, v, r, p])
       | some (.dead er hb) =>
         leaf
-        hint (err er) (← mkAppOptM ``require_no #[none, none, none, none, none, none, e.S, e.hl, now.t, none, er, f, hb])
+        hint (err er) (← mkAppOptM ``require_no #[none, none, none, none, none, none, e.S, e.hl, e.cpi, now.t, none, er, f, hb])
       | some (.guard C v er r) =>
         leaf
         let (T, k) ← withLocalDeclD `hc C fun hc => do
@@ -663,10 +844,11 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
         hint R (e.lem ``bind_if #[now.t, α, q, f, T, v, er, C, ic, r, k])
       | some (.eff v ws' room' r) =>
         withLocalDeclD `t (mkConst ``SvmState) fun t' => do
-          let ty := e.lem ``At #[ws', mkRawNatLit room', t']
+          let ty := e.at_ ws' room' t'
           withLocalDeclD `h ty fun h' => do
-            let (T, p) ← run { now with t := t', ws := ws', room := room', h := h', stk := none } (f.beta #[v])
-            let k ← mkLambdaFVars #[t', h'] p
+            withLocalDeclD `m (← mkAppM ``Moved #[mkRawNatLit 0, mkRawNatLit 0, now.t, t']) fun mv => do
+            let (T, p) ← run { now with t := t', ws := ws', room := room', h := h', stk := none, bufs := ← moved now.bufs mv } (f.beta #[v])
+            let k ← mkLambdaFVars #[t', h', mv] p
             hint T (e.lem ``bind_eff #[now.t, α, q, f, T, v, ws', mkRawNatLit room', r, k])
       | none =>
         let (T, p) ← run now (← mkBind (← openDef q) f)
@@ -681,6 +863,21 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
       let (T, p) ← run now (← openDef m)
       hint T p
 where
+  /-- `p.toNat ≠ 0`, for an address of which `l` bytes can be read. -/
+  nonzero (now : Now) (p : Expr) (l : Nat) : M Expr := do
+    let e ← read
+    let (b, o, hp) ← ptr p
+    let some k ← lit? o | refuse "computed offset" p
+    match b with
+    | .stack x =>
+      let some b := now.bufs.find? (·.p == .fvar x) | refuse "address" p
+      mkAppM ``nz_stack #[b.pf, hp, rflNat k, le k b.size]
+    | .slot i => mkAppM ``nz_slot #[e.S, e.hl, ← fin i, hp, rflNat k, le k 88]
+    | .data i =>
+      let (iE, _, size) ← acct i
+      mkAppM ``nz_data #[e.S, e.hl, iE, mkRawNatLit l, hp, rflNat k, ← fits now (k + l) size p]
+    | .ix => mkAppM ``nz_ix #[e.S, mkRawNatLit l, hp, rflNat k, ← fits now (k + l) (← mkAppM ``ByteArray.size #[e.ix]) p]
+    | _ => refuse "address" p
   joined (now : Now) (J body : Expr) : M (Option (Expr × (Expr → Expr → Expr))) := do
     let e ← read
     let .lam _ α _ _ := J | return none
@@ -708,12 +905,6 @@ where
       let ic ← synthInstance (mkApp (mkConst ``Decidable) C)
       let v ← mkAppOptM ``ite #[none, C, ic, u, w]
       return some (v, fun T p => e.lem ``join #[now.t, α, T, C, ic, D, i, a, b, J, u, w, hb, ha, hb', p])
-  /-- `q = p + o`, for the stack buffer at `p`. -/
-  onStack (p q : Expr) : M (Option (Expr × Expr)) := do
-    if q == p then return some (u64 0, ← mkAppM ``off0 #[p])
-    if let (``HAdd.hAdd, #[_, _, _, _, a, o]) := q.getAppFnArgs then
-      if a == p then return some (o, ← mkEqRefl q)
-    return none
   mkBind (q f : Expr) : M Expr := do
     let α := (← inferType f).bindingDomain!
     return mkAppN (mkConst ``Bind.bind [0, 0]) #[mkConst ``SolanaM, monadBind, α, mkConst ``Unit, q, f]
@@ -732,7 +923,7 @@ where
 
 /-! ### The command -/
 
-def simpNames : List Name := [``decide_eq_true_eq, ``beq_iff_eq, ``bne_iff_ne, ``Bool.and_eq_true, ``Bool.or_eq_true, ``Bool.not_eq_true',
+def simpNames : List Name := [``decide_eq_true_eq, ``false_and, ``and_false, ``true_and, ``and_true, ``beq_iff_eq, ``bne_iff_ne, ``Bool.and_eq_true, ``Bool.or_eq_true, ``Bool.not_eq_true',
   ``Bool.not_eq_true, ``Bool.not_eq_false', ``decide_eq_false_iff_not, ``beq_eq_false_iff_ne, ``ge_iff_le, ``gt_iff_lt, ``ne_eq, ``Bool.decide_eq_true, ``eq_self, ``Bool.true_eq_false, ``true_and, ``and_true, ``Bool.false_eq_true]
 
 partial def errs (T : Expr) : MetaM Expr := do
@@ -771,7 +962,7 @@ def refusals (prog : Expr) (N : Nat) (op : Option Nat) (name : Name) : MetaM Uni
       let one (n : Nat) (S hl : Expr) (simp : Simp.Context) (count : Nat) (countH : Expr) (again : Option (Nat × Expr)) (hs : Array Expr) : MetaM Expr := do
         let inp ← mkAppOptM ``inp #[none, c, ms, sg, ix, pid, hl]
         let pre ← mkAppM ``TxSlotBundle.sPreCpi #[← mkAppM ``HandlerContract.StrictInput.Prefix.slots #[S], cpi]
-        let env : Env := { base := xs.extract 0 5 ++ #[mkNatLit n, S, hl], cpi, S, hl, x := inp, n, ms, ix, pid, pre, known := hop.toList, stops := [], simp, procs, count, countH, refuse := true, again }
+        let env : Env := { base := xs.extract 0 5 ++ #[mkNatLit n, S, hl, cpi], cpi, S, hl, x := inp, n, ms, ix, pid, pre, known := hop.toList, stops := [], simp, procs, count, countH, refuse := true, again }
         let h ← mkAppM ``At.start #[S, cpi, hl]
         let ws ← mkAppOptM ``List.nil #[← mkAppM ``Wr #[mkNatLit n]]
         let ((T, pf), _) ← (run { t := pre, ws, room := 4096, h, facts := ← again.toList.mapM fun (_, a) => return (← whnfD (← inferType a), a) } (prog.beta #[mkConst ``ACC_MEM_LO])).run env |>.run {}
@@ -834,7 +1025,7 @@ elab_rules : command
         let known := match hop with
           | some (h, k) => [(0, mkApp3 (mkConst ``OfNat.ofNat [0]) (mkConst ``UInt8) (mkRawNatLit k) (.app (mkConst ``UInt8.instOfNat) (mkRawNatLit k)), h)]
           | none => []
-        let base := (xs.extract 0 5).push (← inferType hl).getAppArgs[2]! |>.push S |>.push hl
+        let base := (xs.extract 0 5).push (← inferType hl).getAppArgs[2]! |>.push S |>.push hl |>.push cpi
         let env : Env := { base, cpi, S, hl, x, n, ms, ix, pid, pre, known, stops, simp := ctx, procs := #[← Simp.getSimprocs], count := n, countH := hl }
         let h ← mkAppM ``At.start #[S, cpi, hl]
         let ws ← mkAppOptM ``List.nil #[← mkAppM ``Wr #[mkNatLit n]]
@@ -850,7 +1041,7 @@ elab_rules : command
         if v.hasFVar || v.hasMVar then throwError "the tree depends on the proof"
         addDecl <| .defnDecl { name := treeN, levelParams := [], type := ← inferType v, value := v, hints := .abbrev, safety := .safe }
         let hyps := xs ++ (match hop with | some (h, _) => #[h] | none => #[])
-        let sim ← mkAppM ``Sim #[S, hl, mkApp (prog.beta #[mkConst ``ACC_MEM_LO]) pre, mkAppN (mkConst treeN) data]
+        let sim ← mkAppM ``Sim #[S, cpi, hl, mkApp (prog.beta #[mkConst ``ACC_MEM_LO]) pre, mkAppN (mkConst treeN) data]
         let pf ← instantiateMVars (← mkLambdaFVars hyps pf)
         let ty ← instantiateMVars (← mkForallFVars hyps sim)
         let sizeOf (e : Expr) : MetaM Nat := e.numObjs

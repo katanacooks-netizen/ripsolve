@@ -1,3 +1,4 @@
+import LeanSVM.Verify.ConstructivePdaTransferAuto
 import Percolator.Verify.Ripsolve.Statement
 
 /-! Proof tool, not part of any promise. What each step of a `SolanaM` handler does to the accounts; nothing here knows any program.
@@ -41,10 +42,21 @@ def InData (S : Prefix n c ms sg ix pid) (n : Nat) (a : UInt64) : Prop :=
 
 abbrev slotp (S : Prefix n c ms sg ix pid) (i : Fin n) : AccountView := S.slots.slotPtr i.val
 
-structure At (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) (ws : List (Wr n)) (room : Nat) (t : SvmState) : Prop where
-  keep : ∀ a : UInt64, STACK_MEM_HI.toNat ≤ a.toNat → ¬ InData S n a → t.mem a = S.slots.sPre.mem a
+/-- Memory from address `lo` up: the original bytes with the writes `ws` applied. -/
+structure Mem (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) (lo : UInt64) (ws : List (Wr n)) (t : SvmState) : Prop where
+  keep : ∀ a : UInt64, lo.toNat ≤ a.toNat → ¬ InData S n a → t.mem a = S.slots.sPre.mem a
   data : ∀ (i : Fin n) (k : Nat), k < ((inp c ms sg ix pid hl).acct i).data.size →
     t.mem (dataPtr (slotp S i) + UInt64.ofNat k) = byteArrayRead (dat ((inp c ms sg ix pid hl).acct i).data i ws) k
+
+/-- Only memory, the stack pointer and the log moved: what a call to another program reads besides memory is as before. -/
+def Kept (s t : SvmState) : Prop := ∃ mem sp logs, t = { s with mem := mem, stackSp := sp, logs := logs }
+theorem Kept.trans {s t u : SvmState} (h : Kept s t) (k : Kept t u) : Kept s u := by
+  obtain ⟨_, _, _, rfl⟩ := h; obtain ⟨_, _, _, rfl⟩ := k; exact ⟨_, _, _, rfl⟩
+
+/-- The state during a run that started with the call handler `H`. -/
+structure At (S : Prefix n c ms sg ix pid) (H : VerifyCpiHandler) (hl : n ≤ ms.length) (ws : List (Wr n)) (room : Nat) (t : SvmState) : Prop
+    extends Mem S hl STACK_MEM_HI ws t where
+  env : Kept (S.slots.sPreCpi H) t
   slot : t.slot = c.slot
   sp : room ≤ t.stackSp.toNat ∧ t.stackSp.toNat ≤ STACK_MEM_HI.toNat ∧ t.stackSp.toNat % 8 = 0
   ok : ∀ w ∈ ws, w.Ok (inp c ms sg ix pid hl)
@@ -58,16 +70,16 @@ structure Stk (t : SvmState) (p : Ptr) (size : Nat) (cells : List (Nat × UInt64
 /-- Free stack that is guaranteed at a call leaf, so that the callee's buffers cannot wrap around address 0. -/
 abbrev callRoom : Nat := 2048
 
-def Sim (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) (r : SvmStep Unit) : Res n → Prop
+def Sim (S : Prefix n c ms sg ix pid) (H : VerifyCpiHandler) (hl : n ≤ ms.length) (r : SvmStep Unit) : Res n → Prop
   | .err e => ∃ t, r = .err e t
-  | .done ws => ∃ t room, r = .ok () t ∧ At S hl ws room t
-  | .call ws cells m => ∃ t room p, r = m p t ∧ At S hl ws room t ∧ callRoom ≤ room ∧ ∃ size, Stk t p size cells
+  | .done ws => ∃ t room, r = .ok () t ∧ At S H hl ws room t
+  | .call ws cells m => ∃ t room p, r = m p t ∧ At S H hl ws room t ∧ callRoom ≤ room ∧ ∃ size, Stk t p size cells
 
-variable {S : Prefix n c ms sg ix pid} {hl : n ≤ ms.length} {ws : List (Wr n)} {room : Nat} {t : SvmState}
+variable {S : Prefix n c ms sg ix pid} {hl : n ≤ ms.length} {H : VerifyCpiHandler} {ws : List (Wr n)} {room : Nat} {t : SvmState}
 
 /-- The start of a transaction, whatever the programs that it calls do. -/
-theorem At.start (S : Prefix n c ms sg ix pid) (cpi : VerifyCpiHandler) (hl : n ≤ ms.length) : At S hl [] 4096 (S.slots.sPreCpi cpi) :=
-  ⟨fun _ _ _ => rfl, fun i k hk => (S.facts i.val (Nat.lt_of_lt_of_le i.isLt hl) i.isLt).data k hk, rfl,
+theorem At.start (S : Prefix n c ms sg ix pid) (cpi : VerifyCpiHandler) (hl : n ≤ ms.length) : At S cpi hl [] 4096 (S.slots.sPreCpi cpi) :=
+  ⟨⟨fun _ _ _ => rfl, fun i k hk => (S.facts i.val (Nat.lt_of_lt_of_le i.isLt hl) i.isLt).data k hk⟩, ⟨_, _, _, rfl⟩, rfl,
     (by decide : 4096 ≤ STACK_MEM_HI.toNat ∧ STACK_MEM_HI.toNat ≤ STACK_MEM_HI.toNat ∧ STACK_MEM_HI.toNat % 8 = 0),
     fun _ h => nomatch h⟩
 
@@ -87,6 +99,9 @@ theorem slot_nat (S : Prefix n c ms sg ix pid) {j : Nat} (h : j < ms.length) (nd
   have b := f.fits
   rw [e] at b
   exact ⟨f.above, b, u64_add_toNat_noWrap (by change _ + 88 < _; omega)⟩
+
+theorem slot_lo (S : Prefix n c ms sg ix pid) {j : Nat} (h : j < ms.length) (nd : S.slots.nonDup ⟨j, h⟩ = true) :
+    ACC_MEM_LO.toNat ≤ (S.slots.slotPtr j).toNat := (S.slots.slot_info nd).1
 
 /-- A header byte is not a data byte. -/
 theorem hdr_notData (S : Prefix n c ms sg ix pid) {j : Nat} (h : j < ms.length) (nd : S.slots.nonDup ⟨j, h⟩ = true) {a : UInt64}
@@ -135,7 +150,7 @@ theorem slotp_nat (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) (i : Fin 
     (slotp S i).toNat + 88 + ((inp c ms sg ix pid hl).acct i).data.size + 10240 < 2 ^ 64 ∧
     (dataPtr (slotp S i)).toNat = (slotp S i).toNat + 88 := slot_nat S (Nat.lt_of_lt_of_le i.isLt hl) (S.full _ i.isLt)
 
-theorem At.hdr (h : At S hl ws room t) (i : Fin n) (o : UInt64) (w : Nat) (fit : o.toNat + w ≤ 88) :
+theorem At.hdr (h : At S H hl ws room t) (i : Fin n) (o : UInt64) (w : Nat) (fit : o.toNat + w ≤ 88) :
     (slotp S i + o).toNat + w ≤ 2 ^ 64 ∧ ∀ a, inSpanNat (slotp S i + o) w a → t.mem a = S.slots.sPre.mem a := by
   obtain ⟨lo, hi, _⟩ := slotp_nat S hl i
   have e : (slotp S i + o).toNat = (slotp S i).toNat + o.toNat := u64_add_toNat_noWrap (by omega)
@@ -143,7 +158,7 @@ theorem At.hdr (h : At S hl ws room t) (i : Fin n) (o : UInt64) (w : Nat) (fit :
   obtain ⟨h1, h2⟩ := ha
   exact h.keep a (by omega) (hdr_notData S (Nat.lt_of_lt_of_le i.isLt hl) (S.full _ i.isLt) (show (slotp S i).toNat ≤ _ by omega) (show _ < (slotp S i).toNat + 88 by omega))
 
-theorem rd_signer (h : At S hl ws room t) (i : Fin n) :
+theorem rd_signer (h : At S H hl ws room t) (i : Fin n) :
     AccountView.isSigner (slotp S i) t = .ok ((inp c ms sg ix pid hl).signer i) t := by
   have d := (dec S hl).signer i
   have e := readU8_eq_of_mem_agree (h.hdr i ABI.accIsSignerOffset 1 (by decide)).2
@@ -152,7 +167,7 @@ theorem rd_signer (h : At S hl ws room t) (i : Fin n) :
   change SvmStep.ok (t.readU8 _ != 0) _ = _
   rw [e]; exact congrArg (SvmStep.ok · t) d
 
-theorem rd_writable (h : At S hl ws room t) (i : Fin n) :
+theorem rd_writable (h : At S H hl ws room t) (i : Fin n) :
     AccountView.isWritable (slotp S i) t = .ok ((inp c ms sg ix pid hl).writable i) t := by
   have d := (dec S hl).writable i
   have e := readU8_eq_of_mem_agree (h.hdr i ABI.accIsWritableOffset 1 (by decide)).2
@@ -161,7 +176,7 @@ theorem rd_writable (h : At S hl ws room t) (i : Fin n) :
   change SvmStep.ok (t.readU8 _ != 0) _ = _
   rw [e]; exact congrArg (SvmStep.ok · t) d
 
-theorem rd_size (h : At S hl ws room t) (i : Fin n) :
+theorem rd_size (h : At S H hl ws room t) (i : Fin n) :
     AccountView.dataLen (slotp S i) t = .ok (UInt64.ofNat ((inp c ms sg ix pid hl).acct i).data.size) t := by
   have d := (dec S hl).size i
   have f := h.hdr i ABI.accDataLenOffset 8 (by decide)
@@ -171,7 +186,7 @@ theorem rd_size (h : At S hl ws room t) (i : Fin n) :
   change SvmStep.ok (t.readU64 _) _ = _
   rw [e]; exact congrArg (SvmStep.ok · t) d
 
-theorem rd_nonDup (h : At S hl ws room t) (i : Fin n) (e : UInt64) :
+theorem rd_nonDup (h : At S H hl ws room t) (i : Fin n) (e : UInt64) :
     AccountView.requireNonDup (slotp S i) e t = .ok () t := by
   have f := h.hdr i 0 1 (by decide)
   have m := (S.facts i.val (Nat.lt_of_lt_of_le i.isLt hl) i.isLt).marker
@@ -182,7 +197,7 @@ theorem rd_nonDup (h : At S hl ws room t) (i : Fin n) (e : UInt64) :
 theorem in_data {p s o q : UInt64} (hp : p = s + o) (e : o = ABI.accDataOffset + q) : p = dataPtr s + q := by
   rw [hp, e, ← u64_add_assoc]; rfl
 /-- The duplicate marker, read by hand. -/
-theorem rd_marker (h : At S hl ws room t) (i : Fin n) {p q : UInt64} (hp : p = slotp S i + q) (hq : q.toNat = 0) : rawLoadU8 p t = .ok ABI.nonDupMarker t := by
+theorem rd_marker (h : At S H hl ws room t) (i : Fin n) {p q : UInt64} (hp : p = slotp S i + q) (hq : q.toNat = 0) : rawLoadU8 p t = .ok ABI.nonDupMarker t := by
   obtain rfl : q = 0 := UInt64.toNat_inj.mp hq
   have f := h.hdr i 0 1 (by decide)
   have m := (S.facts i.val (Nat.lt_of_lt_of_le i.isLt hl) i.isLt).marker
@@ -190,13 +205,56 @@ theorem rd_marker (h : At S hl ws room t) (i : Fin n) {p q : UInt64} (hp : p = s
   exact congrArg (SvmStep.ok · t) ((f.2 (slotp S i) (by rw [u64_add_0]; exact ⟨Nat.le_refl _, Nat.lt_succ_self _⟩)).trans m)
 
 /-- Key-sized operands of `pubkeyEq` and `pubkeyCopy`. -/
-theorem key_account (h : At S hl ws room t) (i : Fin n) : readPubkey t (keyPtr (slotp S i)) = (inp c ms sg ix pid hl).key i := by
+theorem key_account (h : At S H hl ws room t) (i : Fin n) : readPubkey t (keyPtr (slotp S i)) = (inp c ms sg ix pid hl).key i := by
   have f := h.hdr i ABI.accKeyOffset 32 (by decide)
   exact (readPubkey_eq_of_mem_agree f.1 f.2).trans ((dec S hl).key (.account i) trivial)
-theorem key_owner (h : At S hl ws room t) (i : Fin n) :
+theorem key_owner (h : At S H hl ws room t) (i : Fin n) :
     readPubkey t (ownerPtr (slotp S i)) = ((inp c ms sg ix pid hl).acct i).owner := by
   have f := h.hdr i ABI.accOwnerOffset 32 (by decide)
   exact (readPubkey_eq_of_mem_agree f.1 f.2).trans ((dec S hl).key (.owner i) trivial)
+
+/-- The header of an account, as the runtime writes it. -/
+theorem header (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) (i : Fin n) :
+    let x := inp c ms sg ix pid hl
+    let s := S.slots.sPre
+    let p := slotp S i
+    s.readU8 (p + ABI.accIsSignerOffset) = (if x.signer i then 1 else 0) ∧ s.readU8 (p + ABI.accIsWritableOffset) = (if x.writable i then 1 else 0) ∧
+    s.readU8 (p + ABI.accIsExecutableOffset) = (if (x.acct i).executable then 1 else 0) ∧ readPubkey s (ownerPtr p) = (x.acct i).owner ∧
+    s.readU64 (p + ABI.accLamportsOffset) = (x.acct i).lamports ∧ s.readU64 (p + ABI.accDataLenOffset) = UInt64.ofNat (x.acct i).data.size := by
+  have li := Nat.lt_of_lt_of_le i.isLt hl
+  have li' : i.val < S.slots.specs.length := by rw [TxSlotBundle.specs, txAccSpecs_length]; exact li
+  have nd : (S.slots.specs[i.val]'li').isDup = false := S.slots.hNonDup ⟨i, li⟩ (S.full _ i.isLt)
+  have f := txAccSpecs_nonDup_fields c ms sg li nd
+  have v := S.slots.validInput.slotsValid i.val li'
+  unfold ValidAccSlot at v
+  simp only [nd, Bool.false_eq_true, ↓reduceIte] at v
+  obtain ⟨_, v1, v2, v3, _, v5, v6, v7, _⟩ := v
+  obtain ⟨_, f2, f3, f4, f5, f6, f7⟩ := f
+  exact ⟨v1.trans f4, v2.trans f5, v3.trans f6, v5.trans f2, v6.trans f3, v7.trans f7⟩
+
+section Header
+variable (h : At S H hl ws room t) (i : Fin n) {p q : UInt64} (hp : p = slotp S i + q)
+include h hp
+theorem hdr_8 {o : UInt64} {v : UInt8} (small : Nat.ble (o.toNat + 1) 88 = true) (e : S.slots.sPre.readU8 (slotp S i + o) = v) (hq : q.toNat = o.toNat) : rawLoadU8 p t = .ok v t := by
+  obtain rfl := UInt64.toNat_inj.mp hq
+  rw [hp, ← e]; exact congrArg (SvmStep.ok · t) (readU8_eq_of_mem_agree (h.hdr i _ 1 (Nat.le_of_ble_eq_true small)).2)
+theorem hdr_64 {o : UInt64} {v : UInt64} (small : Nat.ble (o.toNat + 8) 88 = true) (e : S.slots.sPre.readU64 (slotp S i + o) = v) (hq : q.toNat = o.toNat) : rawLoadU64 p t = .ok v t := by
+  obtain rfl := UInt64.toNat_inj.mp hq
+  have f := h.hdr i q 8 (Nat.le_of_ble_eq_true small)
+  rw [hp, ← e]; exact congrArg (SvmStep.ok · t) (readU64_eq_of_mem_agree f.1 f.2)
+theorem hdr_signer (hq : q.toNat = 1) : rawLoadU8 p t = .ok (if (inp c ms sg ix pid hl).signer i then 1 else 0) t := hdr_8 h i hp (o := ABI.accIsSignerOffset) rfl (header S hl i).1 hq
+theorem hdr_writable (hq : q.toNat = 2) : rawLoadU8 p t = .ok (if (inp c ms sg ix pid hl).writable i then 1 else 0) t := hdr_8 h i hp (o := ABI.accIsWritableOffset) rfl (header S hl i).2.1 hq
+theorem hdr_executable (hq : q.toNat = 3) : rawLoadU8 p t = .ok (if ((inp c ms sg ix pid hl).acct i).executable then 1 else 0) t := hdr_8 h i hp (o := ABI.accIsExecutableOffset) rfl (header S hl i).2.2.1 hq
+theorem hdr_owner0 (hq : q.toNat = 40) : rawLoadU64 p t = .ok ((inp c ms sg ix pid hl).acct i).owner.w0 t := hdr_64 h i hp (o := 40) rfl (congrArg Pubkey.w0 (header S hl i).2.2.2.1) hq
+theorem hdr_owner1 (hq : q.toNat = 48) : rawLoadU64 p t = .ok ((inp c ms sg ix pid hl).acct i).owner.w1 t :=
+  hdr_64 h i hp (o := 40 + 8) rfl (by rw [← u64_add_assoc]; exact congrArg Pubkey.w1 (header S hl i).2.2.2.1) hq
+theorem hdr_owner2 (hq : q.toNat = 56) : rawLoadU64 p t = .ok ((inp c ms sg ix pid hl).acct i).owner.w2 t :=
+  hdr_64 h i hp (o := 40 + 16) rfl (by rw [← u64_add_assoc]; exact congrArg Pubkey.w2 (header S hl i).2.2.2.1) hq
+theorem hdr_owner3 (hq : q.toNat = 64) : rawLoadU64 p t = .ok ((inp c ms sg ix pid hl).acct i).owner.w3 t :=
+  hdr_64 h i hp (o := 40 + 24) rfl (by rw [← u64_add_assoc]; exact congrArg Pubkey.w3 (header S hl i).2.2.2.1) hq
+theorem hdr_lamports (hq : q.toNat = 72) : rawLoadU64 p t = .ok ((inp c ms sg ix pid hl).acct i).lamports t := hdr_64 h i hp (o := ABI.accLamportsOffset) rfl (header S hl i).2.2.2.2.1 hq
+theorem hdr_size (hq : q.toNat = 80) : rawLoadU64 p t = .ok (UInt64.ofNat ((inp c ms sg ix pid hl).acct i).data.size) t := hdr_64 h i hp (o := ABI.accDataLenOffset) rfl (header S hl i).2.2.2.2.2 hq
+end Header
 
 theorem after_nat (S : Prefix n c ms sg ix pid) : STACK_MEM_HI.toNat ≤ (afterAccsPtr ACC_MEM_LO S.slots.specs).toNat ∧
     (afterAccsPtr ACC_MEM_LO S.slots.specs).toNat + 8 + ix.size + 32 < 2 ^ 64 := by
@@ -208,7 +266,7 @@ theorem after_nat (S : Prefix n c ms sg ix pid) : STACK_MEM_HI.toNat ≤ (afterA
 
 abbrev ixs (S : Prefix n c ms sg ix pid) : LeanSVM.ByteSlice := TxBuilderAuto.ixSlice S.slots
 
-theorem At.after (h : At S hl ws room t) (o w : Nat) (fit : o + w ≤ 8 + ix.size + 32) {p : UInt64}
+theorem At.after (h : At S H hl ws room t) (o w : Nat) (fit : o + w ≤ 8 + ix.size + 32) {p : UInt64}
     (hp : p.toNat = (afterAccsPtr ACC_MEM_LO S.slots.specs).toNat + o) :
     p.toNat + w ≤ 2 ^ 64 ∧ ∀ a, inSpanNat p w a → t.mem a = S.slots.sPre.mem a := by
   obtain ⟨lo, hi⟩ := after_nat S
@@ -221,7 +279,7 @@ theorem ixp_nat (S : Prefix n c ms sg ix pid) :
   have h := after_nat S
   exact u64_add_toNat_noWrap (b := 8) (show (afterAccsPtr ACC_MEM_LO S.slots.specs).toNat + 8 < _ by omega)
 
-theorem key_program (h : At S hl ws room t) : readPubkey t S.slots.progIdPtr = pid := by
+theorem key_program (h : At S H hl ws room t) : readPubkey t S.slots.progIdPtr = pid := by
   have a := after_nat S
   have p := ixp_nat S
   have e : S.slots.progIdPtr.toNat = (afterAccsPtr ACC_MEM_LO S.slots.specs).toNat + (8 + ix.size) := by
@@ -230,7 +288,7 @@ theorem key_program (h : At S hl ws room t) : readPubkey t S.slots.progIdPtr = p
   have f := h.after (8 + ix.size) 32 (by omega) e
   exact (readPubkey_eq_of_mem_agree f.1 f.2).trans ((dec S hl).key .program trivial)
 
-theorem rd_ix8 (h : At S hl ws room t) (o : UInt64) (fit : o.toNat + 1 ≤ ix.size) :
+theorem rd_ix8 (h : At S H hl ws room t) (o : UInt64) (fit : o.toNat + 1 ≤ ix.size) :
     loadU8 (ixs S).ptr o t = .ok (byteArrayRead ix o.toNat) t := by
   have a := after_nat S
   have p := ixp_nat S
@@ -239,7 +297,7 @@ theorem rd_ix8 (h : At S hl ws room t) (o : UInt64) (fit : o.toNat + 1 ≤ ix.si
   change SvmStep.ok (S.slots.sPre.readU8 _) _ = _ at d
   injection d with d
   exact congrArg (SvmStep.ok · t) ((readU8_eq_of_mem_agree f.2).trans d)
-theorem rd_ix64 (h : At S hl ws room t) (o : UInt64) (fit : o.toNat + 8 ≤ ix.size) :
+theorem rd_ix64 (h : At S H hl ws room t) (o : UInt64) (fit : o.toNat + 8 ≤ ix.size) :
     loadU64 (ixs S).ptr o t = .ok (byteArrayReadU64 ix o.toNat) t := by
   have a := after_nat S
   have p := ixp_nat S
@@ -251,7 +309,7 @@ theorem rd_ix64 (h : At S hl ws room t) (o : UInt64) (fit : o.toNat + 8 ≤ ix.s
 
 section Data
 set_option linter.unusedSectionVars false
-variable (h : At S hl ws room t) (i : Fin n) (o : UInt64)
+variable (h : At S H hl ws room t) (i : Fin n) (o : UInt64)
 include h
 theorem At.span : SpanValid (dataPtr (slotp S i)) (UInt64.ofNat ((inp c ms sg ix pid hl).acct i).data.size) ∧
     (UInt64.ofNat ((inp c ms sg ix pid hl).acct i).data.size).toNat = ((inp c ms sg ix pid hl).acct i).data.size := by
@@ -294,23 +352,24 @@ theorem memReadBytes_at (m : Ptr → UInt8) (p : Ptr) {i n : Nat} (hi : i < n) :
       rw [memReadBytes, List.getElem?_cons_succ, ih _ (by omega), u64_add_assoc, UInt64.ofNat_add, UInt64.add_comm 1]
       rfl
 
-theorem At.store (h : At S hl ws room t) (i : Fin n) (o : UInt64) {bytes : List UInt8} {t' : SvmState}
-    (wr : (inp c ms sg ix pid hl).writable i = true) (own : ((inp c ms sg ix pid hl).acct i).owner = pid)
+theorem Mem.store {lo : UInt64} (low : lo.toNat ≤ ACC_MEM_LO.toNat) (h : Mem S hl lo ws t) (i : Fin n) (o : UInt64) {bytes : List UInt8} {t' : SvmState}
     (fit : o.toNat + bytes.length ≤ ((inp c ms sg ix pid hl).acct i).data.size)
-    (frame : ∀ a, ¬ inSpanNat (dataPtr (slotp S i) + o) bytes.length a → t'.mem a = t.mem a)
+    (frame : ∀ a : UInt64, lo.toNat ≤ a.toNat → ¬ inSpanNat (dataPtr (slotp S i) + o) bytes.length a → t'.mem a = t.mem a)
     (written : memReadBytes t'.mem (dataPtr (slotp S i) + o) bytes.length = bytes)
-    (slot : t'.slot = t.slot) (sp : t'.stackSp = t.stackSp) : At S hl (⟨i, o.toNat, bytes⟩ :: ws) room t' := by
+    : Mem S hl lo (⟨i, o.toNat, bytes⟩ :: ws) t' := by
   have li := Nat.lt_of_lt_of_le i.isLt hl
   obtain ⟨loi, hii, di⟩ := slotp_nat S hl i
+  have li' : ACC_MEM_LO.toNat ≤ (slotp S i).toNat := slot_lo S li (S.full _ i.isLt)
   have e : (dataPtr (slotp S i) + o).toNat = (slotp S i).toNat + 88 + o.toNat := by
     rw [u64_add_toNat_noWrap (by omega)]; omega
-  refine ⟨fun a la na => ?_, fun j k hk => ?_, slot.trans h.slot, sp ▸ h.sp, ?_⟩
-  · refine (frame a fun q => na ⟨i.val, li, i.isLt, ?_⟩).trans (h.keep a la na)
+  refine ⟨fun a la na => ?_, fun j k hk => ?_⟩
+  · refine (frame a la fun q => na ⟨i.val, li, i.isLt, ?_⟩).trans (h.keep a la na)
     obtain ⟨q1, q2⟩ := q
     change (dataPtr (slotp S i)).toNat ≤ _ ∧ _ < (dataPtr (slotp S i)).toNat + ((inp c ms sg ix pid hl).acct i).data.size
     omega
   · have lj := Nat.lt_of_lt_of_le j.isLt hl
     obtain ⟨loj, hij, dj⟩ := slotp_nat S hl j
+    have lj' : ACC_MEM_LO.toNat ≤ (slotp S j).toNat := slot_lo S lj (S.full _ j.isLt)
     have ea : (dataPtr (slotp S j) + UInt64.ofNat k).toNat = (slotp S j).toNat + 88 + k := by
       rw [u64_add_ofNat_toNat_noWrap (by omega)]; omega
     by_cases ne : i = j
@@ -328,63 +387,88 @@ theorem At.store (h : At S hl ws room t) (i : Fin n) (o : UInt64) {bytes : List 
         apply UInt64.toNat_inj.mp
         rw [UInt64.toNat_add, UInt64.toNat_ofNat', UInt64.toNat_ofNat']
         omega
-      · refine (frame _ fun q => ins ?_).trans (old.trans ?_)
+      · refine (frame _ (by omega) fun q => ins ?_).trans (old.trans ?_)
         · obtain ⟨q1, q2⟩ := q; omega
         · split
           · rw [List.getElem?_eq_none (by omega)]; rfl
           · rfl
     · rw [dat, ite_eq_right ne]
-      refine (frame _ fun q => ?_).trans (h.data j k hk)
+      refine (frame _ (by omega) fun q => ?_).trans (h.data j k hk)
       obtain ⟨q1, q2⟩ := q
       have dis := apart S (i := ⟨i.val, li⟩) (j := ⟨j.val, lj⟩) (fun x => ne (Fin.ext (Fin.mk.inj x))) (S.full _ i.isLt) (S.full _ j.isLt)
       change (slotp S i).toNat + 88 + ((inp c ms sg ix pid hl).acct i).data.size + 10240 ≤ (slotp S j).toNat ∨
         (slotp S j).toNat + 88 + ((inp c ms sg ix pid hl).acct j).data.size + 10240 ≤ (slotp S i).toNat at dis
       omega
-  · intro w hw
+theorem At.store (h : At S H hl ws room t) (i : Fin n) (o : UInt64) {bytes : List UInt8} {t' : SvmState}
+    (wr : (inp c ms sg ix pid hl).writable i = true) (own : ((inp c ms sg ix pid hl).acct i).owner = pid)
+    (fit : o.toNat + bytes.length ≤ ((inp c ms sg ix pid hl).acct i).data.size)
+    (frame : ∀ a, ¬ inSpanNat (dataPtr (slotp S i) + o) bytes.length a → t'.mem a = t.mem a)
+    (written : memReadBytes t'.mem (dataPtr (slotp S i) + o) bytes.length = bytes)
+    (env : Kept t t') (slot : t'.slot = t.slot) (sp : t'.stackSp = t.stackSp) : At S H hl (⟨i, o.toNat, bytes⟩ :: ws) room t' :=
+  ⟨h.toMem.store (by decide) i o fit (fun a _ => frame a) written, h.env.trans env, slot.trans h.slot, sp ▸ h.sp, fun w hw => by
     rcases List.mem_cons.mp hw with rfl | hw
     · exact ⟨wr, own, fit⟩
-    · exact h.ok w hw
+    · exact h.ok w hw⟩
 
 theorem span_write (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) (i : Fin n) (o : UInt64) (w : Nat)
     (fit : o.toNat + w ≤ ((inp c ms sg ix pid hl).acct i).data.size) : (dataPtr (slotp S i) + o).toNat + w ≤ 2 ^ 64 := by
   obtain ⟨_, b, d⟩ := slotp_nat S hl i
   rw [u64_add_toNat_noWrap (by omega)]; omega
 
+/-- Of the live stack, only the `len` bytes from `a` on changed. -/
+def Moved (a len : Nat) (t t' : SvmState) : Prop := t'.stackSp.toNat ≤ t.stackSp.toNat ∧
+  ∀ x : UInt64, t.stackSp.toNat ≤ x.toNat → x.toNat < STACK_MEM_HI.toNat → ¬ (a ≤ x.toNat ∧ x.toNat < a + len) → t'.mem x = t.mem x
+
 /-- `m` runs without error, returns `v` and leads to a state with writes `ws'`. -/
-def Eff {α : Type} (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) (m : SolanaM α) (t : SvmState) (v : α)
-    (ws' : List (Wr n)) (room' : Nat) : Prop := ∃ t', m t = .ok v t' ∧ At S hl ws' room' t'
+def Eff {α : Type} (S : Prefix n c ms sg ix pid) (H : VerifyCpiHandler) (hl : n ≤ ms.length) (m : SolanaM α) (t : SvmState) (v : α)
+    (ws' : List (Wr n)) (room' : Nat) : Prop := ∃ t', m t = .ok v t' ∧ At S H hl ws' room' t' ∧ Moved 0 0 t t'
+
+/-- A store into account data leaves the stack alone. -/
+theorem moved_store (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) (i : Fin n) (o : UInt64) {w : Nat} {t t' : SvmState}
+    (fit : o.toNat + w ≤ ((inp c ms sg ix pid hl).acct i).data.size)
+    (frame : ∀ a, ¬ inSpanNat (dataPtr (slotp S i) + o) w a → t'.mem a = t.mem a) (sp : t'.stackSp = t.stackSp) : Moved 0 0 t t' := by
+  obtain ⟨lo, b, d⟩ := slotp_nat S hl i
+  refine ⟨by rw [sp]; exact Nat.le_refl _, fun x _ hx _ => frame x fun q => ?_⟩
+  have q := q.1
+  rw [u64_add_toNat_noWrap (by omega)] at q
+  omega
 
 section Stores
-variable (h : At S hl ws room t) (i : Fin n) (o : UInt64)
+variable (h : At S H hl ws room t) (i : Fin n) (o : UInt64)
   (wr : (inp c ms sg ix pid hl).writable i = true) (own : ((inp c ms sg ix pid hl).acct i).owner = pid)
 include h wr own
+theorem storing {α : Type} {m : SolanaM α} {v : α} {bytes : List UInt8} {t' : SvmState} (fit : o.toNat + bytes.length ≤ ((inp c ms sg ix pid hl).acct i).data.size)
+    (run : m t = .ok v t') (frame : ∀ a, ¬ inSpanNat (dataPtr (slotp S i) + o) bytes.length a → t'.mem a = t.mem a)
+    (written : memReadBytes t'.mem (dataPtr (slotp S i) + o) bytes.length = bytes)
+    (env : Kept t t') (slot : t'.slot = t.slot) (sp : t'.stackSp = t.stackSp) : Eff S H hl m t v (⟨i, o.toNat, bytes⟩ :: ws) room :=
+  ⟨t', run, h.store i o wr own fit frame written env slot sp, moved_store S hl i o fit frame sp⟩
 theorem st_8 (v : UInt8) (fit : o.toNat + 1 ≤ ((inp c ms sg ix pid hl).acct i).data.size) :
-    Eff S hl (storeU8 (dataPtr (slotp S i)) o v) t () (⟨i, o.toNat, [v]⟩ :: ws) room := by
-  refine ⟨_, rfl, h.store i o wr own fit (fun a na => ?_) ?_ rfl rfl⟩
+    Eff S H hl (storeU8 (dataPtr (slotp S i)) o v) t () (⟨i, o.toNat, [v]⟩ :: ws) room := by
+  refine storing h i o wr own fit rfl (fun a na => ?_) ?_ ⟨_, _, _, rfl⟩ rfl rfl
   · have : a ≠ dataPtr (slotp S i) + o := fun e => na (e ▸ ⟨Nat.le_refl _, Nat.lt_succ_self _⟩)
     simp [SvmState.writeU8, this]
   · simp [memReadBytes, SvmState.writeU8]
 theorem st_32 (v : UInt32) (fit : o.toNat + 4 ≤ ((inp c ms sg ix pid hl).acct i).data.size) :
-    Eff S hl (storeU32 (dataPtr (slotp S i)) o v) t () (⟨i, o.toNat, u32ToLeBytes v⟩ :: ws) room := by
+    Eff S H hl (storeU32 (dataPtr (slotp S i)) o v) t () (⟨i, o.toNat, u32ToLeBytes v⟩ :: ws) room := by
   have sp := span_write S hl i o 4 fit
-  refine ⟨_, rfl, h.store i o wr own fit (fun a na => ?_) ?_ rfl rfl⟩
+  refine storing h i o wr own fit rfl (fun a na => ?_) ?_ ⟨_, _, _, rfl⟩ rfl rfl
   · exact SymExec.mem_writeU32_of_not_wspan t v (fun x => na ((SymExec.WSpan.iff_inSpanNat sp).mp x))
   · exact (memReadBytes_4_eq_u32ToLeBytes ..).trans (congrArg u32ToLeBytes (readU32_writeU32_same ..))
 theorem st_64 (v : UInt64) (fit : o.toNat + 8 ≤ ((inp c ms sg ix pid hl).acct i).data.size) :
-    Eff S hl (storeU64 (dataPtr (slotp S i)) o v) t () (⟨i, o.toNat, u64ToLeBytes v⟩ :: ws) room := by
+    Eff S H hl (storeU64 (dataPtr (slotp S i)) o v) t () (⟨i, o.toNat, u64ToLeBytes v⟩ :: ws) room := by
   have sp := span_write S hl i o 8 fit
-  refine ⟨_, rfl, h.store i o wr own fit (fun a na => ?_) ?_ rfl rfl⟩
+  refine storing h i o wr own fit rfl (fun a na => ?_) ?_ ⟨_, _, _, rfl⟩ rfl rfl
   · exact mem_writeU64_outside_span t _ a v sp na
   · exact (memReadBytes_8_eq_u64ToLeBytes ..).trans (congrArg u64ToLeBytes (readU64_writeU64_same' ..))
 end Stores
 
 /-- Stack work: memory above the stack is unchanged. -/
-theorem At.stack {t' : SvmState} (h : At S hl ws room t) {room' : Nat} (mem : MemStackOr t t' (fun _ => False))
-    (slot : t'.slot = t.slot) (sp : room' ≤ t'.stackSp.toNat ∧ t'.stackSp.toNat ≤ STACK_MEM_HI.toNat ∧ t'.stackSp.toNat % 8 = 0) :
-    At S hl ws room' t' := by
+theorem At.stack {t' : SvmState} (h : At S H hl ws room t) {room' : Nat} (mem : MemStackOr t t' (fun _ => False))
+    (env : Kept t t') (slot : t'.slot = t.slot) (sp : room' ≤ t'.stackSp.toNat ∧ t'.stackSp.toNat ≤ STACK_MEM_HI.toNat ∧ t'.stackSp.toNat % 8 = 0) :
+    At S H hl ws room' t' := by
   have up : ∀ a : UInt64, STACK_MEM_HI.toNat ≤ a.toNat → t'.mem a = t.mem a := fun a la =>
     mem a (by unfold stackOrRegion; simp only [or_false]; omega)
-  refine ⟨fun a la na => (up a la).trans (h.keep a la na), fun i k hk => (up _ ?_).trans (h.data i k hk), slot.trans h.slot, sp, h.ok⟩
+  refine ⟨⟨fun a la na => (up a la).trans (h.keep a la na), fun i k hk => (up _ ?_).trans (h.data i k hk)⟩, h.env.trans env, slot.trans h.slot, sp, h.ok⟩
   obtain ⟨lo, hi, d⟩ := slotp_nat S hl i
   rw [u64_add_ofNat_toNat_noWrap (by omega)]; omega
 
@@ -409,24 +493,55 @@ theorem clockWith_ok {E : UInt64 → UInt64} {s t : SvmState} {v : UInt64} (h : 
     | false => rw [e] at h; cases h
     | true => rw [e] at h; exact (congrArg (fun p => rawLoadU64 p _) (u64_add_0 _)).trans h) h
 
-theorem ef_getClock (h : At S hl ws room t) (r : 41 ≤ room) : Eff S hl getClockSlot t c.slot ws (room - 40) := by
+/-- The clock is written into a stack buffer. -/
+theorem clock_run {b : UInt64} (nz : b ≠ 0) (al : b.toNat % 8 = 0) (top : b.toNat + 40 ≤ STACK_MEM_HI.toNat) :
+    ∃ t', sysGetClock b t = .ok 0 t' ∧ Kept t t' ∧ t'.slot = t.slot ∧ t'.stackSp = t.stackSp ∧
+      (∀ x, ¬ (b.toNat ≤ x.toNat ∧ x.toNat < b.toNat + 40) → t'.mem x = t.mem x) ∧
+      t'.readU64 b = t.slot ∧ t'.readU64 (b + 8) = t.epochStartTimestamp ∧ t'.readU64 (b + 16) = t.epoch ∧
+      t'.readU64 (b + 24) = t.leaderScheduleEpoch ∧ t'.readU64 (b + 32) = t.unixTimestamp := by
+  have hi : STACK_MEM_HI.toNat < 2 ^ 60 := by decide
+  have lo : STACK_MEM_HI.toNat ≤ ACC_MEM_LO.toNat := by decide
+  obtain ⟨t', run, w⟩ := (sysGetClock_spec b t).2 nz (by omega) al
+  have run' := run
+  unfold sysGetClock at run'
+  rw [ite_eq_right (by simpa using nz), ite_eq_right (by simp; omega)] at run'
+  injection run' with _ e
+  subst e
+  have n (k : UInt64) (hk : k.toNat ≤ 32) : (b + k).toNat = b.toNat + k.toNat := u64_add_toNat_noWrap (by omega)
+  have n8 := n 8 (by decide); have n16 := n 16 (by decide); have n24 := n 24 (by decide); have n32 := n 32 (by decide)
+  rw [show (8 : UInt64).toNat = 8 from rfl] at n8
+  rw [show (16 : UInt64).toNat = 16 from rfl] at n16
+  rw [show (24 : UInt64).toNat = 24 from rfl] at n24
+  rw [show (32 : UInt64).toNat = 32 from rfl] at n32
+  refine ⟨_, run, ⟨_, _, _, rfl⟩, rfl, rfl, fun x hx => ?_, w⟩
+  have off {u : SvmState} {q v : UInt64} (f : q.toNat + 8 ≤ 2 ^ 64) (o : ¬ (q.toNat ≤ x.toNat ∧ x.toNat < q.toNat + 8)) : (u.writeU64 q v).mem x = u.mem x :=
+    mem_writeU64_outside_span u _ x v f o
+  rw [off (by omega) (by omega), off (by omega) (by omega), off (by omega) (by omega), off (by omega) (by omega), off (by omega) (by omega)]
+
+theorem ef_getClock (h : At S H hl ws room t) (r : 41 ≤ room) : Eff S H hl getClockSlot t c.slot ws (room - 40) := by
   obtain ⟨r1, r2, r3⟩ := h.sp
-  obtain ⟨v, t', x, rfl, sp⟩ := TxForward.fwd_getClockSlot t ⟨by omega, r2⟩ r3
-  have e : t'.stackSp.toNat = t.stackSp.toNat - 40 := by
-    rw [sp, u64_sub_toNat_noWrap (by change 40 ≤ _; omega)]; rfl
-  exact ⟨t', h.slot ▸ x.run, h.stack x.mem x.slotEq (by omega)⟩
-theorem ef_clock (E : UInt64 → UInt64) (h : At S hl ws room t) (r : 41 ≤ room) : Eff S hl (clockWith E) t c.slot ws (room - 40) := by
+  have e : (t.stackSp - 40).toNat = t.stackSp.toNat - 40 := by
+    rw [u64_sub_toNat_noWrap (by change 40 ≤ _; omega)]; rfl
+  let u : SvmState := { t with stackSp := t.stackSp - 40 }
+  obtain ⟨t', run, env, slot, sp, frame, v, _⟩ := clock_run (t := u) (b := t.stackSp - 40)
+    (fun z => by have := congrArg UInt64.toNat z; rw [e] at this; change _ = 0 at this; omega) (by omega) (by omega)
+  have sp' : t'.stackSp.toNat = t.stackSp.toNat - 40 := (congrArg UInt64.toNat sp).trans e
+  refine ⟨t', ?_, h.stack (fun a na => frame a fun q => na (.inl (by omega))) (.trans ⟨_, _, _, rfl⟩ env) slot (by omega),
+    by omega, fun x lo _ _ => frame x (by omega)⟩
+  refine (CheckedDispatch.bind_ok (m := sysGetClock (t.stackSp - 40)) run).trans ?_
+  exact congrArg (SvmStep.ok · t') (v.trans h.slot)
+theorem ef_clock (E : UInt64 → UInt64) (h : At S H hl ws room t) (r : 41 ≤ room) : Eff S H hl (clockWith E) t c.slot ws (room - 40) := by
   obtain ⟨t', r, h'⟩ := ef_getClock h r
   exact ⟨t', clockWith_ok r, h'⟩
 
 /-- Logs touch no memory. -/
-theorem ef_log64 (h : At S hl ws room t) (a b d e f : UInt64) : Eff S hl (log64 a b d e f) t () ws room :=
-  ⟨_, rfl, ⟨h.keep, h.data, h.slot, h.sp, h.ok⟩⟩
+theorem ef_log64 (h : At S H hl ws room t) (a b d e f : UInt64) : Eff S H hl (log64 a b d e f) t () ws room :=
+  ⟨_, rfl, ⟨⟨h.keep, h.data⟩, h.env.trans ⟨_, _, _, rfl⟩, h.slot, h.sp, h.ok⟩, Nat.le_refl _, fun _ _ _ _ => rfl⟩
 
 /-! ### Header words, block copies, the stack -/
 
 section KeyWords
-variable (h : At S hl ws room t) (i : Fin n) {p q : UInt64} (hp : p = slotp S i + q)
+variable (h : At S H hl ws room t) (i : Fin n) {p q : UInt64} (hp : p = slotp S i + q)
 include h hp
 theorem key_w0 (hk : q.toNat = 8) : rawLoadU64 p t = .ok ((inp c ms sg ix pid hl).key i).w0 t := by
   obtain rfl : q = 8 := UInt64.toNat_inj.mp hk
@@ -442,43 +557,94 @@ theorem key_w3 (hk : q.toNat = 32) : rawLoadU64 p t = .ok ((inp c ms sg ix pid h
   subst hp; rw [← u64_add_assoc]; exact congrArg (SvmStep.ok · t) (congrArg Pubkey.w3 (key_account h i))
 end KeyWords
 
-/-- Copying an account's key into account data. -/
-theorem raw_copy (h : At S hl ws room t) (i j : Fin n) {p q : UInt64} {k : Nat} (hp : p = dataPtr (slotp S i) + q) (hk : q.toNat = k)
-    (wr : (inp c ms sg ix pid hl).writable i = true) (own : ((inp c ms sg ix pid hl).acct i).owner = pid)
-    (fit : k + 32 ≤ ((inp c ms sg ix pid hl).acct i).data.size) :
-    Eff S hl (pubkeyCopy p (keyPtr (slotp S j))) t () (⟨i, k, pubkeyToBytes ((inp c ms sg ix pid hl).key j)⟩ :: ws) room := by
-  subst hp hk
-  obtain ⟨loi, hii, di⟩ := slotp_nat S hl i
-  obtain ⟨loj, hij, dj⟩ := slotp_nat S hl j
-  have sp := span_write S hl i q 32 fit
-  have kj : (keyPtr (slotp S j)).toNat = (slotp S j).toNat + 8 := u64_add_toNat_noWrap (b := 8) (show (slotp S j).toNat + 8 < _ by omega)
-  have e : (dataPtr (slotp S i) + q).toNat = (slotp S i).toNat + 88 + q.toNat := by rw [u64_add_toNat_noWrap (by omega)]; omega
-  have dis : spansDisjoint (dataPtr (slotp S i) + q) 32 (keyPtr (slotp S j)) 32 := by
-    unfold spansDisjoint
-    rw [show (32 : UInt64).toNat = 32 from rfl, e, kj]
-    by_cases ij : i = j
-    · subst ij; omega
-    · have li := Nat.lt_of_lt_of_le i.isLt hl
-      have lj := Nat.lt_of_lt_of_le j.isLt hl
-      have dis := apart S (i := ⟨i.val, li⟩) (j := ⟨j.val, lj⟩) (fun x => ij (Fin.ext (Fin.mk.inj x))) (S.full _ i.isLt) (S.full _ j.isLt)
-      change (slotp S i).toNat + 88 + ((inp c ms sg ix pid hl).acct i).data.size + 10240 ≤ (slotp S j).toNat ∨
-        (slotp S j).toNat + 88 + ((inp c ms sg ix pid hl).acct j).data.size + 10240 ≤ (slotp S i).toNat at dis
-      omega
-  refine ⟨_, (pubkeyCopy_ok_iff _ _ t _ dis sp (by omega)).mpr rfl, h.store i q wr own fit (fun a na => ?_) ?_ rfl rfl⟩
-  · exact mem_writePubkey_outside_span t _ a _ sp na
-  · rw [key_account h j]
-    exact (memReadBytes_32_eq_pubkeyToBytes _ _).trans (congrArg pubkeyToBytes (readPubkey_writePubkey_same t _ _ sp))
+/-! Copying a key: where it may come from. `High q`: from an account, the instruction or the program id, so not from the stack.
+`Away S hl i k q`: it does not overlap the 32 bytes at offset `k` in the data of account `i`. -/
+def High (q : Ptr) : Prop := STACK_MEM_HI.toNat ≤ q.toNat ∧ q.toNat + 32 ≤ 2 ^ 64
+def Away (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) (i : Fin n) (k : Nat) (q : Ptr) : Prop :=
+  k + 32 ≤ ((inp c ms sg ix pid hl).acct i).data.size → (slotp S i).toNat + 88 + k + 32 ≤ q.toNat ∨ q.toNat + 32 ≤ (slotp S i).toNat + 88 + k
 
-theorem raw_zero (h : At S hl ws room t) (i : Fin n) {p q r count : UInt64} {k m : Nat} (hp : p + r = dataPtr (slotp S i) + q)
+theorem high_slot (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) (o : Ptr) {q : Ptr} {k' : Nat} (hk : o.toNat = k') (j : Fin n) (hp : q = slotp S j + o) (l : k' + 32 ≤ 88) : High q := by
+  obtain ⟨a, b, _⟩ := slotp_nat S hl j
+  have e : q.toNat = (slotp S j).toNat + k' := by rw [hp, u64_add_toNat_noWrap (by omega), hk]
+  exact ⟨by omega, by omega⟩
+section Sources
+variable (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) (o : Ptr) {q : Ptr} {k' : Nat} (hk : o.toNat = k')
+include hk
+theorem high_data (j : Fin n) (hp : q = dataPtr (slotp S j) + o) (l : k' + 32 ≤ ((inp c ms sg ix pid hl).acct j).data.size) : High q := by
+  obtain ⟨a, b, d⟩ := slotp_nat S hl j
+  have e : q.toNat = (slotp S j).toNat + 88 + k' := by rw [hp, u64_add_toNat_noWrap (by omega), hk, d]
+  exact ⟨by omega, by omega⟩
+theorem away_slot (i j : Fin n) (k : Nat) (hp : q = slotp S j + o) (l : k' + 32 ≤ 88) : Away S hl i k q := fun fit => by
+  obtain ⟨a, b, _⟩ := slotp_nat S hl j
+  have e : q.toNat = (slotp S j).toNat + k' := by rw [hp, u64_add_toNat_noWrap (by omega), hk]
+  by_cases ij : i = j
+  · subst ij; omega
+  · have dis := apart S (i := ⟨i.val, Nat.lt_of_lt_of_le i.isLt hl⟩) (j := ⟨j.val, Nat.lt_of_lt_of_le j.isLt hl⟩) (fun x => ij (Fin.ext (Fin.mk.inj x))) (S.full _ i.isLt) (S.full _ j.isLt)
+    change (slotp S i).toNat + 88 + ((inp c ms sg ix pid hl).acct i).data.size + 10240 ≤ (slotp S j).toNat ∨
+      (slotp S j).toNat + 88 + ((inp c ms sg ix pid hl).acct j).data.size + 10240 ≤ (slotp S i).toNat at dis
+    omega
+theorem away_data (i j : Fin n) (k : Nat) (hp : q = dataPtr (slotp S j) + o) (l : k' + 32 ≤ ((inp c ms sg ix pid hl).acct j).data.size)
+    (off : i ≠ j ∨ k + 32 ≤ k' ∨ k' + 32 ≤ k) : Away S hl i k q := fun fit => by
+  obtain ⟨a, b, d⟩ := slotp_nat S hl j
+  have e : q.toNat = (slotp S j).toNat + 88 + k' := by rw [hp, u64_add_toNat_noWrap (by omega), hk, d]
+  by_cases ij : i = j
+  · subst ij; have := off.resolve_left (fun x => x rfl); omega
+  · have dis := apart S (i := ⟨i.val, Nat.lt_of_lt_of_le i.isLt hl⟩) (j := ⟨j.val, Nat.lt_of_lt_of_le j.isLt hl⟩) (fun x => ij (Fin.ext (Fin.mk.inj x))) (S.full _ i.isLt) (S.full _ j.isLt)
+    change (slotp S i).toNat + 88 + ((inp c ms sg ix pid hl).acct i).data.size + 10240 ≤ (slotp S j).toNat ∨
+      (slotp S j).toNat + 88 + ((inp c ms sg ix pid hl).acct j).data.size + 10240 ≤ (slotp S i).toNat at dis
+    omega
+omit hk in
+theorem after_all (i : Fin n) (hq : (afterAccsPtr ACC_MEM_LO S.slots.specs).toNat ≤ q.toNat) (k : Nat) : Away S hl i k q := fun fit => by
+  obtain ⟨a, b, d⟩ := slotp_nat S hl i
+  refine .inl (Nat.le_of_not_lt fun lt => ?_)
+  have e : (dataPtr (slotp S i) + UInt64.ofNat (k + 31)).toNat = (slotp S i).toNat + 88 + (k + 31) := by rw [u64_add_ofNat_toNat_noWrap (by omega), d]
+  exact after_notData S (a := dataPtr (slotp S i) + UInt64.ofNat (k + 31)) (by omega)
+    ⟨i.val, Nat.lt_of_lt_of_le i.isLt hl, i.isLt, by change (dataPtr (slotp S i)).toNat ≤ _; omega, by change _ < (dataPtr (slotp S i)).toNat + ((inp c ms sg ix pid hl).acct i).data.size; omega⟩
+theorem ix_at (hp : q = afterAccsPtr ACC_MEM_LO S.slots.specs + 8 + o) (l : k' + 32 ≤ ix.size) : High q ∧ (afterAccsPtr ACC_MEM_LO S.slots.specs).toNat ≤ q.toNat := by
+  obtain ⟨a, b⟩ := after_nat S
+  have e : (afterAccsPtr ACC_MEM_LO S.slots.specs + 8).toNat = _ + 8 := u64_add_toNat_noWrap (b := 8) (show (afterAccsPtr ACC_MEM_LO S.slots.specs).toNat + 8 < _ by omega)
+  have : q.toNat = (afterAccsPtr ACC_MEM_LO S.slots.specs).toNat + 8 + k' := by rw [hp, u64_add_toNat_noWrap (by omega), hk, e]
+  exact ⟨⟨by omega, by omega⟩, by omega⟩
+end Sources
+theorem prog_at (S : Prefix n c ms sg ix pid) : High S.slots.progIdPtr ∧ (afterAccsPtr ACC_MEM_LO S.slots.specs).toNat ≤ S.slots.progIdPtr.toNat := by
+  have a := after_nat S
+  have p := ixp_nat S
+  have e : S.slots.progIdPtr.toNat = (afterAccsPtr ACC_MEM_LO S.slots.specs).toNat + (8 + ix.size) := by
+    change ((ixs S).ptr + UInt64.ofNat ix.size).toNat = _
+    rw [u64_add_ofNat_toNat_noWrap (by omega)]; omega
+  exact ⟨⟨by omega, by omega⟩, by omega⟩
+
+/-- Copying a key into account data. -/
+theorem raw_copy (h : At S H hl ws room t) (i : Fin n) {p q o : UInt64} {k : Nat} {v : Pubkey} (hp : p = dataPtr (slotp S i) + o) (hk : o.toNat = k)
+    (wr : (inp c ms sg ix pid hl).writable i = true) (own : ((inp c ms sg ix pid hl).acct i).owner = pid)
+    (fit : k + 32 ≤ ((inp c ms sg ix pid hl).acct i).data.size) (hv : readPubkey t q = v) (hq : q.toNat + 32 ≤ 2 ^ 64) (dis : Away S hl i k q) :
+    Eff S H hl (pubkeyCopy p q) t () (⟨i, k, pubkeyToBytes v⟩ :: ws) room := by
+  subst hp hk hv
+  obtain ⟨loi, hii, di⟩ := slotp_nat S hl i
+  have sp := span_write S hl i o 32 fit
+  have e : (dataPtr (slotp S i) + o).toNat = (slotp S i).toNat + 88 + o.toNat := by rw [u64_add_toNat_noWrap (by omega)]; omega
+  refine storing h i o wr own fit ((pubkeyCopy_ok_iff _ _ t _ ?_ sp hq).mpr rfl) (fun a na => ?_) ?_ ⟨_, _, _, rfl⟩ rfl rfl
+  · unfold spansDisjoint
+    rw [show (32 : UInt64).toNat = 32 from rfl, e]
+    exact dis fit
+  · exact mem_writePubkey_outside_span t _ a _ sp na
+  · exact (memReadBytes_32_eq_pubkeyToBytes _ _).trans (congrArg pubkeyToBytes (readPubkey_writePubkey_same t _ _ sp))
+
+theorem kept_zero (p r count : UInt64) {t t' : SvmState} {v : Unit} (h : CPI.zeroWords p r count t = .ok v t') : Kept t t' := by
+  induction r, count using CPI.zeroWords.induct generalizing t with
+  | case1 r count z => rw [CPI.zeroWords, dite_eq_left z] at h; cases h; exact ⟨_, _, _, rfl⟩
+  | case2 r count z ih => rw [CPI.zeroWords, dite_eq_right z] at h; exact .trans ⟨_, _, _, rfl⟩ (ih h)
+
+theorem raw_zero (h : At S H hl ws room t) (i : Fin n) {p q r count : UInt64} {k m : Nat} (hp : p + r = dataPtr (slotp S i) + q)
     (hk : q.toNat = k) (wr : (inp c ms sg ix pid hl).writable i = true) (own : ((inp c ms sg ix pid hl).acct i).owner = pid)
     (nw : p.toNat + r.toNat + count.toNat * 8 < 2 ^ 64) (hm : count.toNat * 8 = m)
     (fit : k + m ≤ ((inp c ms sg ix pid hl).acct i).data.size) :
-    Eff S hl (CPI.zeroWords p r count) t () (⟨i, k, List.replicate m 0⟩ :: ws) room := by
+    Eff S H hl (CPI.zeroWords p r count) t () (⟨i, k, List.replicate m 0⟩ :: ws) room := by
   subst hk hm
   obtain ⟨u, t', x, _⟩ := TxForward.fwd_zeroWords p r count t nw
   obtain ⟨sp, zero, same⟩ := CPI.zeroWords_exact p r count t t' nw x.run
   have e : (p + r).toNat = p.toNat + r.toNat := u64_add_toNat_noWrap (by omega)
-  refine ⟨t', x.run, h.store i q wr own (by rw [List.length_replicate]; exact fit) (fun a na => ?_) ?_ x.slotEq sp⟩
+  refine storing h i q wr own (by rw [List.length_replicate]; exact fit) x.run (fun a na => ?_) ?_ (kept_zero p r count x.run) x.slotEq sp
   · rw [List.length_replicate, ← hp] at na
     refine same a ?_
     unfold inSpanNat at na
@@ -497,37 +663,85 @@ theorem no_wrap (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) (i : Fin n)
   obtain ⟨_, b, d⟩ := slotp_nat S hl i
   omega
 
+/-- A live stack buffer of `size` bytes at `p`. -/
+def Buf (t : SvmState) (p : Ptr) (size : Nat) : Prop := t.stackSp.toNat ≤ p.toNat ∧ p.toNat + size ≤ STACK_MEM_HI.toNat ∧ p.toNat % 8 = 0 ∧ p ≠ 0
+/-- What was stored in it at offset `o`. -/
+def Cell (t : SvmState) (p : Ptr) (o : Nat) (bytes : List UInt8) : Prop := memReadBytes t.mem (p + UInt64.ofNat o) bytes.length = bytes
+
+theorem Buf.keep {t' : SvmState} {p : Ptr} {size a l : Nat} (b : Buf t p size) (m : Moved a l t t') : Buf t' p size := ⟨Nat.le_trans m.1 b.1, b.2⟩
+theorem Buf.nat {p : Ptr} {size o : Nat} (b : Buf t p size) (l : o ≤ size) : (p + UInt64.ofNat o).toNat = p.toNat + o ∧ p.toNat + size < 2 ^ 60 := by
+  have hi : STACK_MEM_HI.toNat < 2 ^ 60 := by decide
+  have := b.2.1
+  exact ⟨u64_add_ofNat_toNat_noWrap (by omega), by omega⟩
+theorem bytes_same {m m' : Ptr → UInt8} {p : Ptr} {n : Nat} (h : ∀ k, k < n → m' (p + UInt64.ofNat k) = m (p + UInt64.ofNat k)) : memReadBytes m' p n = memReadBytes m p n := by
+  apply List.ext_getElem?
+  intro k
+  by_cases hk : k < n
+  · rw [memReadBytes_at _ _ hk, memReadBytes_at _ _ hk, h k hk]
+  · rw [List.getElem?_eq_none (by rw [memReadBytes_len]; omega), List.getElem?_eq_none (by rw [memReadBytes_len]; omega)]
+theorem Cell.keep {t' : SvmState} {p : Ptr} {size o a l : Nat} {bytes : List UInt8} (x : Cell t p o bytes) (b : Buf t p size) (m : Moved a l t t')
+    (fit : o + bytes.length ≤ size) (off : p.toNat + o + bytes.length ≤ a ∨ a + l ≤ p.toNat + o ∨ l = 0) : Cell t' p o bytes := by
+  refine (bytes_same fun k hk => ?_).trans x
+  obtain ⟨e, w⟩ := b.nat (o := o) (by omega)
+  have ek : (p + UInt64.ofNat o + UInt64.ofNat k).toNat = p.toNat + o + k := by rw [u64_add_ofNat_toNat_noWrap (by omega), e]
+  have := b.1
+  have := b.2.1
+  exact m.2 _ (by omega) (by omega) (by omega)
+/-- A store at another place of the same buffer. -/
+theorem Cell.beside {t' : SvmState} {p : Ptr} {size o k l : Nat} {bytes : List UInt8} (x : Cell t p o bytes) (b : Buf t p size) (m : Moved (p.toNat + k) l t t')
+    (fit : o + bytes.length ≤ size) (off : o + bytes.length ≤ k ∨ k + l ≤ o) : Cell t' p o bytes := x.keep b m fit (by omega)
+/-- A store into a lower buffer, and into a higher one. -/
+theorem Cell.above {t' : SvmState} {p q : Ptr} {size o k l s : Nat} {bytes : List UInt8} (x : Cell t p o bytes) (b : Buf t p size) (m : Moved (q.toNat + k) l t t')
+    (fit : o + bytes.length ≤ size) (lt : q.toNat + s ≤ p.toNat) (kl : k + l ≤ s) : Cell t' p o bytes := x.keep b m fit (by omega)
+theorem Cell.below {t' : SvmState} {p q : Ptr} {size o k l : Nat} {bytes : List UInt8} (x : Cell t p o bytes) (b : Buf t p size) (m : Moved (q.toNat + k) l t t')
+    (fit : o + bytes.length ≤ size) (lt : p.toNat + size ≤ q.toNat) : Cell t' p o bytes := x.keep b m fit (by omega)
+theorem Cell.quiet {t' : SvmState} {p : Ptr} {size o : Nat} {bytes : List UInt8} (x : Cell t p o bytes) (b : Buf t p size) (m : Moved 0 0 t t')
+    (fit : o + bytes.length ≤ size) : Cell t' p o bytes := x.keep b m fit (.inr (.inr rfl))
+/-- A new buffer lies below the older ones. -/
+theorem newer {p q : Ptr} {s size : Nat} (e : p.toNat + s = t.stackSp.toNat) (b : Buf t q size) : p.toNat + s ≤ q.toNat := Nat.le_trans (Nat.le_of_eq e) b.1
+theorem at_off {p q o : Ptr} {k : Nat} (hp : q = p + o) (hk : o.toNat = k) : q = p + UInt64.ofNat k := by rw [hp, ← hk, UInt64.ofNat_toNat]
+theorem cell_64 {p q o : Ptr} {k : Nat} {v : UInt64} (x : Cell t p k (u64ToLeBytes v)) (hp : q = p + o) (hk : o.toNat = k) : rawLoadU64 q t = .ok v t := by
+  rw [at_off hp hk]
+  exact congrArg (SvmStep.ok · t) (u64ToLeBytes_injective ((memReadBytes_8_eq_u64ToLeBytes ..).symm.trans x))
+theorem cell_32 {p q o : Ptr} {k : Nat} {v : UInt32} (x : Cell t p k (u32ToLeBytes v)) (hp : q = p + o) (hk : o.toNat = k) : rawLoadU32 q t = .ok v t := by
+  rw [at_off hp hk]
+  exact congrArg (SvmStep.ok · t) (u32ToLeBytes_injective ((memReadBytes_4_eq_u32ToLeBytes ..).symm.trans x))
+theorem cell_8 {p q o : Ptr} {k : Nat} {v : UInt8} (x : Cell t p k [v]) (hp : q = p + o) (hk : o.toNat = k) : rawLoadU8 q t = .ok v t := by
+  rw [at_off hp hk]
+  exact congrArg (SvmStep.ok · t) (List.cons.inj x).1
+theorem cell_key {p q o : Ptr} {k : Nat} {v : Pubkey} (x : Cell t p k (pubkeyToBytes v)) (hp : q = p + o) (hk : o.toNat = k) : readPubkey t q = v := by
+  rw [at_off hp hk]
+  exact pubkeyToBytes_injective ((memReadBytes_32_eq_pubkeyToBytes ..).symm.trans x)
+
 /-- A stack buffer. -/
-theorem alloc (h : At S hl ws room t) {sz : UInt64} {s : Nat} (al : ((sz + 7) &&& 0xFFFFFFFFFFFFFFF8).toNat = s)
+theorem alloc (h : At S H hl ws room t) {sz : UInt64} {s : Nat} (al : ((sz + 7) &&& 0xFFFFFFFFFFFFFFF8).toNat = s)
     (r : s + 1 ≤ room) (m8 : s % 8 = 0) :
-    ∃ p t', stackAlloc sz t = .ok p t' ∧ At S hl ws (room - s) t' ∧ Stk t' p s [] := by
+    ∃ p t', stackAlloc sz t = .ok p t' ∧ At S H hl ws (room - s) t' ∧ Stk t' p s [] ∧ Buf t' p s ∧ Moved 0 0 t t' ∧ p.toNat + s = t.stackSp.toNat := by
   obtain ⟨r1, r2, r3⟩ := h.sp
   have e : (t.stackSp - ((sz + 7) &&& 0xFFFFFFFFFFFFFFF8)).toNat = t.stackSp.toNat - s := by
     rw [u64_sub_toNat_noWrap (by omega), al]
-  refine ⟨_, _, rfl, h.stack (fun a _ => rfl) rfl (by rw [e]; omega), ⟨by rw [e]; omega, rfl, nofun⟩⟩
+  refine ⟨_, _, rfl, h.stack (fun a _ => rfl) ⟨_, _, _, rfl⟩ rfl (by rw [e]; omega), ⟨by rw [e]; omega, rfl, nofun⟩,
+    ⟨Nat.le_refl _, by rw [e]; omega, by rw [e]; omega, fun z => by have := congrArg UInt64.toNat z; rw [e] at this; change _ = 0 at this; omega⟩,
+    ⟨by change (t.stackSp - _).toNat ≤ _; rw [e]; omega, fun _ _ _ _ => rfl⟩, by rw [e]; omega⟩
 
 /-- A word stored into the stack buffer. -/
-theorem push (h : At S hl ws room t) {p q o : Ptr} {size : Nat} {cells : List (Nat × UInt64)} (b : Stk t p size cells) (v : UInt64)
+theorem push {p q o : Ptr} {size : Nat} {cells : List (Nat × UInt64)} (b : Stk t p size cells) (v : UInt64)
     {k : Nat} (hp : q = p + o) (hk : o.toNat = k) (fit : k + 8 ≤ size)
     (free : cells.all (fun w => Nat.ble (w.1 + 8) k || Nat.ble (k + 8) w.1 && Nat.ble (w.1 + 8) size) = true) :
-    ∃ t', rawStoreU64 q v t = .ok () t' ∧ At S hl ws room t' ∧ Stk t' p size ((k, v) :: cells) := by
+    Stk (t.writeU64 q v) p size ((k, v) :: cells) := by
   subst hp hk
   have top := b.top
   have hi : STACK_MEM_HI.toNat < 2 ^ 60 := by decide
   have e : (p + o).toNat = p.toNat + o.toNat := u64_add_toNat_noWrap (by omega)
-  refine ⟨_, rfl, h.stack (fun a na => ?_) rfl h.sp, ⟨top, b.sp, fun w hw => ?_⟩⟩
-  · refine mem_writeU64_outside_span t _ a v (by omega) (fun q => na ?_)
-    unfold stackOrRegion
-    have e8 : (8 : UInt64).toNat = 8 := rfl
-    exact .inl (by obtain ⟨q1, q2⟩ := q; omega)
-  · rcases List.mem_cons.mp hw with rfl | hw
-    · dsimp only; rw [show UInt64.ofNat o.toNat = o from UInt64.ofNat_toNat ..]; exact readU64_writeU64_same' ..
-    · have f := List.all_eq_true.mp free w hw
-      simp only [Bool.or_eq_true, Bool.and_eq_true, Nat.ble_eq] at f
-      have ew : (p + UInt64.ofNat w.1).toNat = p.toNat + w.1 := u64_add_ofNat_toNat_noWrap (by omega)
-      rw [← b.has w hw]
-      exact readU64_writeU64_disjoint_span t _ _ v (by omega) (by omega) (by
-        unfold spansDisjoint; rw [show (8 : UInt64).toNat = 8 from rfl]; omega)
+  refine ⟨top, b.sp, fun w hw => ?_⟩
+  rcases List.mem_cons.mp hw with rfl | hw
+  · dsimp only; rw [show UInt64.ofNat o.toNat = o from UInt64.ofNat_toNat ..]; exact readU64_writeU64_same' ..
+  · have f := List.all_eq_true.mp free w hw
+    simp only [Bool.or_eq_true, Bool.and_eq_true, Nat.ble_eq] at f
+    have ew : (p + UInt64.ofNat w.1).toNat = p.toNat + w.1 := u64_add_ofNat_toNat_noWrap (by omega)
+    rw [← b.has w hw]
+    exact readU64_writeU64_disjoint_span t _ _ v (by omega) (by omega) (by
+      unfold spansDisjoint; rw [show (8 : UInt64).toNat = 8 from rfl]; omega)
 
 /-! ### Reading back what was written -/
 
@@ -576,33 +790,256 @@ variable {α β : Type} {m : SolanaM α} {f : α → SolanaM Unit} {T T' : Res n
 theorem val_run {f : α → SolanaM Unit} (r : m t = .ok v t) : (m >>= f) t = f v t := by
   show (match m t with | .ok a s => f a s | .err e s => .err e s) = _
   rw [r]
-theorem bind_pure (k : Sim S hl (f v t) T) : Sim S hl (((pure v : SolanaM α) >>= f) t) T := k
-theorem bind_val (r : m t = .ok v t) (k : Sim S hl (f v t) T) : Sim S hl ((m >>= f) t) T := by
-  show Sim S hl (match m t with | .ok a s => f a s | .err e s => .err e s) T
+theorem bind_pure (k : Sim S H hl (f v t) T) : Sim S H hl (((pure v : SolanaM α) >>= f) t) T := k
+theorem bind_val (r : m t = .ok v t) (k : Sim S H hl (f v t) T) : Sim S H hl ((m >>= f) t) T := by
+  show Sim S H hl (match m t with | .ok a s => f a s | .err e s => .err e s) T
   rw [r]; exact k
-theorem bind_eff {ws' : List (Wr n)} {room' : Nat} (r : Eff S hl m t v ws' room')
-    (k : ∀ t', At S hl ws' room' t' → Sim S hl (f v t') T) : Sim S hl ((m >>= f) t) T := by
-  obtain ⟨t', r, a⟩ := r
-  show Sim S hl (match m t with | .ok a s => f a s | .err e s => .err e s) T
-  rw [r]; exact k t' a
-theorem bind_alloc {f : Ptr → SolanaM Unit} (h : At S hl ws room t) {sz : UInt64} {s room' : Nat}
+theorem bind_eff {ws' : List (Wr n)} {room' : Nat} (r : Eff S H hl m t v ws' room')
+    (k : ∀ t', At S H hl ws' room' t' → Moved 0 0 t t' → Sim S H hl (f v t') T) : Sim S H hl ((m >>= f) t) T := by
+  obtain ⟨t', r, a, b⟩ := r
+  show Sim S H hl (match m t with | .ok a s => f a s | .err e s => .err e s) T
+  rw [r]; exact k t' a b
+theorem bind_alloc {f : Ptr → SolanaM Unit} (h : At S H hl ws room t) {sz : UInt64} {s room' : Nat}
     (al : ((sz + 7) &&& 0xFFFFFFFFFFFFFFF8).toNat = s) (r : s + 1 ≤ room) (m8 : s % 8 = 0) (hr : room - s = room')
-    (k : ∀ p t', At S hl ws room' t' → Stk t' p s [] → Sim S hl (f p t') T) : Sim S hl ((stackAlloc sz >>= f) t) T := by
-  obtain ⟨p, t', e, a, b⟩ := alloc h al r m8
-  show Sim S hl (match stackAlloc sz t with | .ok a s => f a s | .err e s => .err e s) T
-  rw [e]; exact k p t' (hr ▸ a) b
-theorem bind_push {f : Unit → SolanaM Unit} (h : At S hl ws room t) {p q o : Ptr} {size : Nat} {cells : List (Nat × UInt64)}
-    (b : Stk t p size cells) (w : UInt64) {k : Nat} (hp : q = p + o) (hk : o.toNat = k) (fit : k + 8 ≤ size)
+    (k : ∀ p t', At S H hl ws room' t' → Stk t' p s [] → Buf t' p s → Moved 0 0 t t' → p.toNat + s = t.stackSp.toNat → Sim S H hl (f p t') T) : Sim S H hl ((stackAlloc sz >>= f) t) T := by
+  obtain ⟨p, t', e, a, b, u, m, q⟩ := alloc h al r m8
+  show Sim S H hl (match stackAlloc sz t with | .ok a s => f a s | .err e s => .err e s) T
+  rw [e]; exact k p t' (hr ▸ a) b u m q
+/-- A store into a stack buffer: `l` bytes at offset `k`. The accounts do not change, nor does the rest of the stack. -/
+def Puts (S : Prefix n c ms sg ix pid) (H : VerifyCpiHandler) (hl : n ≤ ms.length) (m : SolanaM α) (t : SvmState) (v : α) (ws : List (Wr n)) (room : Nat)
+    (p : Ptr) (k : Nat) (bytes : List UInt8) : Prop :=
+  ∃ t', m t = .ok v t' ∧ At S H hl ws room t' ∧ Cell t' p k bytes ∧ Moved (p.toNat + k) bytes.length t t' ∧ t'.stackSp = t.stackSp
+theorem bind_puts {p : Ptr} {k : Nat} {bytes : List UInt8} (r : Puts S H hl m t v ws room p k bytes)
+    (c : ∀ t', At S H hl ws room t' → Cell t' p k bytes → Moved (p.toNat + k) bytes.length t t' → Sim S H hl (f v t') T) : Sim S H hl ((m >>= f) t) T := by
+  obtain ⟨t', r, a, b, d, _⟩ := r
+  show Sim S H hl (match m t with | .ok a s => f a s | .err e s => .err e s) T
+  rw [r]; exact c t' a b d
+/-- The same into the newest buffer, whose words are also kept as a list for a call that the reader does not enter. -/
+theorem bind_push {f : Unit → SolanaM Unit} {p q o : Ptr} {size : Nat} {cells : List (Nat × UInt64)}
+    (b : Stk t p size cells) (w : UInt64) {k : Nat} (hp : q = p + o) (hk : o.toNat = k) (r : Puts S H hl (rawStoreU64 q w) t () ws room p k (u64ToLeBytes w)) (fit : k + 8 ≤ size)
     (free : cells.all (fun w => Nat.ble (w.1 + 8) k || Nat.ble (k + 8) w.1 && Nat.ble (w.1 + 8) size) = true)
-    (c : ∀ t', At S hl ws room t' → Stk t' p size ((k, w) :: cells) → Sim S hl (f () t') T) :
-    Sim S hl ((rawStoreU64 q w >>= f) t) T := by
-  obtain ⟨t', e, a, b⟩ := push h b w hp hk fit free
-  show Sim S hl (match rawStoreU64 q w t with | .ok a s => f a s | .err e s => .err e s) T
-  rw [e]; exact c t' a b
+    (c : ∀ t', At S H hl ws room t' → Cell t' p k (u64ToLeBytes w) → Moved (p.toNat + k) 8 t t' → Stk t' p size ((k, w) :: cells) → Sim S H hl (f () t') T) :
+    Sim S H hl ((rawStoreU64 q w >>= f) t) T := by
+  obtain ⟨t', r, a, x, m, _⟩ := r
+  have b' := push b w hp hk fit free
+  have e : rawStoreU64 q w t = .ok () (t.writeU64 q w) := rfl
+  show Sim S H hl (match rawStoreU64 q w t with | .ok a s => f a s | .err e s => .err e s) T
+  rw [e]; rw [e] at r; injection r with _ r; subst r; exact c _ a x m b'
+theorem puts (h : At S H hl ws room t) {p q o : Ptr} {size k : Nat} (b : Buf t p size) (hp : q = p + o) (hk : o.toNat = k) {bytes : List UInt8}
+    (fit : k + bytes.length ≤ size) {t' : SvmState} (run : m t = .ok v t') (env : Kept t t') (slot : t'.slot = t.slot) (sp : t'.stackSp = t.stackSp)
+    (frame : ∀ a, ¬ inSpanNat q bytes.length a → t'.mem a = t.mem a) (written : memReadBytes t'.mem q bytes.length = bytes) :
+    Puts S H hl m t v ws room p k bytes := by
+  have e := at_off hp hk
+  subst e
+  obtain ⟨w, _⟩ := b.nat (o := k) (by omega)
+  have := b.2.1
+  refine ⟨t', run, h.stack (fun a na => frame a fun x => na (.inl ?_)) env slot (by rw [sp]; exact h.sp), written, ⟨by rw [sp]; exact Nat.le_refl _, fun x _ _ nx => frame x fun y => nx ?_⟩, sp⟩
+  · have := x.2; omega
+  · obtain ⟨y1, y2⟩ := y; omega
+theorem fits {t : SvmState} {p q o : Ptr} {size k w : Nat} (b : Buf t p size) (hp : q = p + o) (hk : o.toNat = k) (fit : k + w ≤ size) : q.toNat + w ≤ 2 ^ 64 := by
+  have e := at_off hp hk
+  subst e
+  obtain ⟨w, _⟩ := b.nat (o := k) (by omega)
+  omega
+section Puts
+variable (h : At S H hl ws room t) {p q o : Ptr} {size k : Nat} (b : Buf t p size) (hp : q = p + o) (hk : o.toNat = k)
+include h b hp hk
+theorem puts_8 (v : UInt8) (fit : k + 1 ≤ size) : Puts S H hl (rawStoreU8 q v) t () ws room p k [v] := by
+  refine puts h b hp hk fit rfl ⟨_, _, _, rfl⟩ rfl rfl (fun a na => ?_) (by simp [memReadBytes, SvmState.writeU8])
+  have : a ≠ q := fun e => na (e ▸ ⟨Nat.le_refl _, Nat.lt_succ_self _⟩)
+  simp [SvmState.writeU8, this]
+theorem puts_32 (v : UInt32) (fit : k + 4 ≤ size) : Puts S H hl (rawStoreU32 q v) t () ws room p k (u32ToLeBytes v) :=
+  puts h b hp hk fit rfl ⟨_, _, _, rfl⟩ rfl rfl
+    (fun a na => SymExec.mem_writeU32_of_not_wspan t v fun x => na ((SymExec.WSpan.iff_inSpanNat (fits b hp hk fit)).mp x))
+    ((memReadBytes_4_eq_u32ToLeBytes ..).trans (congrArg u32ToLeBytes (readU32_writeU32_same ..)))
+theorem puts_64 (v : UInt64) (fit : k + 8 ≤ size) : Puts S H hl (rawStoreU64 q v) t () ws room p k (u64ToLeBytes v) :=
+  puts h b hp hk fit rfl ⟨_, _, _, rfl⟩ rfl rfl (fun a na => mem_writeU64_outside_span t _ a v (fits b hp hk fit) na)
+    ((memReadBytes_8_eq_u64ToLeBytes ..).trans (congrArg u64ToLeBytes (readU64_writeU64_same' ..)))
+theorem puts_key {r : Ptr} {v : Pubkey} (hv : readPubkey t r = v) (hr : High r) (fit : k + 32 ≤ size) : Puts S H hl (pubkeyCopy q r) t () ws room p k (pubkeyToBytes v) := by
+  have w := fits b hp hk fit
+  subst hv
+  have top := b.2.1
+  have e := (b.nat (o := k) (by omega)).1
+  have e' := at_off hp hk
+  refine puts h b hp hk fit ((pubkeyCopy_ok_iff _ _ t _ ?_ w hr.2).mpr rfl) ⟨_, _, _, rfl⟩ rfl rfl (fun a na => mem_writePubkey_outside_span t _ a _ w na)
+    ((memReadBytes_32_eq_pubkeyToBytes _ _).trans (congrArg pubkeyToBytes (readPubkey_writePubkey_same t _ _ w)))
+  unfold spansDisjoint
+  have := hr.1
+  rw [show (32 : UInt64).toNat = 32 from rfl, e', e]; omega
+end Puts
+/-! ### Program addresses -/
+
+/-- What the syscall finds for these seeds: the address and its bump. Opaque, as no proof may run the search (up to 255 hashes); `pda_eq` says what it is. -/
+abbrev PdaBox := {f : List UInt8 → Pubkey → Option (List UInt8 × UInt8) // ∀ s p, f s p = tryFindPda s (pubkeyToBytes p)}
+instance : Inhabited PdaBox := ⟨⟨fun s p => tryFindPda s (pubkeyToBytes p), fun _ _ => rfl⟩⟩
+opaque pdaBox : PdaBox
+def pda : List UInt8 → Pubkey → Option (List UInt8 × UInt8) := pdaBox.1
+theorem pda_eq (seeds : List UInt8) (pid : Pubkey) : pda seeds pid = tryFindPda seeds (pubkeyToBytes pid) := pdaBox.2 seeds pid
+def pdaKey (seeds : List UInt8) (pid : Pubkey) : Pubkey := bytesToPubkey ((pda seeds pid).getD ([], 0)).1
+def pdaBump (seeds : List UInt8) (pid : Pubkey) : UInt8 := ((pda seeds pid).getD ([], 0)).2
+
+theorem pda_len {seeds : List UInt8} {pid : Pubkey} {d : List UInt8} {b : UInt8} (e : pda seeds pid = some (d, b)) : d.length = 32 := by
+  rw [pda_eq] at e; exact (tryFindPda_some_spec _ _ e).2.2.2.1
+theorem pda_key {seeds : List UInt8} {pid : Pubkey} {d : List UInt8} {b : UInt8} (e : pda seeds pid = some (d, b)) : pubkeyToBytes (pdaKey seeds pid) = d := by
+  unfold pdaKey; rw [e]; exact pubkeyToBytes_bytesToPubkey d (pda_len e)
+theorem pda_bump {seeds : List UInt8} {pid : Pubkey} {d : List UInt8} {b : UInt8} (e : pda seeds pid = some (d, b)) : pdaBump seeds pid = b :=
+  congrArg (fun x : Option (List UInt8 × UInt8) => (x.getD ([], 0)).2) e
+
+/-- One seed: `bytes` lie at `a`. -/
+def Seed (t : SvmState) (a : Ptr) (l : Nat) (bytes : List UInt8) : Prop := l ≤ 32 ∧ (l = 0 ∨ a.toNat ≠ 0) ∧ memReadBytes t.mem a l = bytes
+theorem seed_none {a : Ptr} : Seed t a 0 [] := ⟨Nat.zero_le _, .inl rfl, rfl⟩
+theorem seed_cell {p q o : Ptr} {k : Nat} {bytes : List UInt8} (x : Cell t p k bytes) (hp : q = p + o) (hk : o.toNat = k) (l : bytes.length ≤ 32) (nz : q.toNat ≠ 0) :
+    Seed t q bytes.length bytes := ⟨l, .inr nz, by rw [at_off hp hk]; exact x⟩
+theorem seed_key {q : Ptr} {v : Pubkey} (e : readPubkey t q = v) (nz : q.toNat ≠ 0) : Seed t q 32 (pubkeyToBytes v) :=
+  ⟨Nat.le_refl _, .inr nz, (memReadBytes_32_eq_pubkeyToBytes ..).trans (congrArg _ e)⟩
+theorem seed_64 {q : Ptr} {v : UInt64} (e : rawLoadU64 q t = .ok v t) (nz : q.toNat ≠ 0) : Seed t q 8 (u64ToLeBytes v) :=
+  ⟨by decide, .inr nz, (memReadBytes_8_eq_u64ToLeBytes ..).trans (congrArg _ (by injection e))⟩
+/-- The table of seeds, from its end. -/
+theorem seeds_nil {a : Ptr} : decodeSignerSeedGroup t.mem a 0 = some [] := rfl
+theorem seeds_cons {p a len : Ptr} {size k l m : Nat} {bytes rest : List UInt8} (b : Buf t p size) (x : Cell t p k (u64ToLeBytes a)) (y : Cell t p (k + 8) (u64ToLeBytes len))
+    (fit : k + 16 ≤ size) (hl : len.toNat = l) (s : Seed t a l bytes) (r : decodeSignerSeedGroup t.mem (p + UInt64.ofNat (k + 16)) m = some rest) :
+    decodeSignerSeedGroup t.mem (p + UInt64.ofNat k) (m + 1) = some (bytes ++ rest) := by
+  have next (j : Nat) (h : j ≤ 16) : p + UInt64.ofNat k + UInt64.ofNat j = p + UInt64.ofNat (k + j) := by
+    apply UInt64.toNat_inj.mp
+    obtain ⟨e, w⟩ := b.nat (o := k) (by omega)
+    rw [u64_add_ofNat_toNat_noWrap (by omega), e, (b.nat (o := k + j) (by omega)).1, Nat.add_assoc]
+  have ea : memReadU64 t.mem (p + UInt64.ofNat k) = a := u64ToLeBytes_injective ((memReadBytes_8_eq_u64ToLeBytes t.mem _).symm.trans x)
+  have el : memReadU64 t.mem (p + UInt64.ofNat k + 8) = len := by
+    rw [show (8 : UInt64) = UInt64.ofNat 8 from rfl, next 8 (by decide)]
+    exact u64ToLeBytes_injective ((memReadBytes_8_eq_u64ToLeBytes t.mem _).symm.trans y)
+  obtain ⟨s1, s2, s3⟩ := s
+  rw [decodeSignerSeedGroup]
+  simp only [ea, el, show p + UInt64.ofNat k + 16 = p + UInt64.ofNat (k + 16) from next 16 (Nat.le_refl _), r, hl, s3]
+  have small : ¬ len > MAX_PDA_SEED_LEN := by
+    rw [gt_iff_lt, UInt64.lt_iff_toNat_lt, hl]; exact Nat.not_lt.mpr s1
+  have good : (len != 0 && a == 0) = false := by
+    rcases s2 with z | z
+    · have : len = 0 := UInt64.toNat_inj.mp (hl.trans z)
+      simp [this]
+    · have : a ≠ 0 := fun e => z (by rw [e]; rfl)
+      simp [this]
+  simp [small, good]
+
+theorem seeds_as {a : Ptr} {m : Nat} {s s' : List UInt8} (d : decodeSignerSeedGroup t.mem a m = some s) (e : s = s') : decodeSignerSeedGroup t.mem a m = some s' := e ▸ d
+theorem nz_stack {p q o : Ptr} {size k : Nat} (b : Buf t p size) (hp : q = p + o) (hk : o.toNat = k) (l : k ≤ size) : q.toNat ≠ 0 := by
+  rw [at_off hp hk, (b.nat l).1]
+  have : p.toNat ≠ 0 := fun e => b.2.2.2 (UInt64.toNat_inj.mp e)
+  omega
+theorem nz_slot (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) (i : Fin n) {q o : Ptr} {k : Nat} (hp : q = slotp S i + o) (hk : o.toNat = k) (l : k ≤ 88) : q.toNat ≠ 0 := by
+  obtain ⟨a, b, _⟩ := slotp_nat S hl i
+  have : 0 < STACK_MEM_HI.toNat := by decide
+  rw [hp, u64_add_toNat_noWrap (by omega)]; omega
+theorem nz_data (S : Prefix n c ms sg ix pid) (hl : n ≤ ms.length) (i : Fin n) {q o : Ptr} {k : Nat} (w : Nat) (hp : q = dataPtr (slotp S i) + o) (hk : o.toNat = k)
+    (l : k + w ≤ ((inp c ms sg ix pid hl).acct i).data.size) : q.toNat ≠ 0 := by
+  obtain ⟨a, b, d⟩ := slotp_nat S hl i
+  have : 0 < STACK_MEM_HI.toNat := by decide
+  rw [hp, u64_add_toNat_noWrap (by omega)]; omega
+theorem nz_ix (S : Prefix n c ms sg ix pid) {q o : Ptr} {k : Nat} (w : Nat) (hp : q = afterAccsPtr ACC_MEM_LO S.slots.specs + 8 + o) (hk : o.toNat = k) (l : k + w ≤ ix.size) : q.toNat ≠ 0 := by
+  obtain ⟨a, b⟩ := after_nat S
+  have : 0 < STACK_MEM_HI.toNat := by decide
+  have e : (afterAccsPtr ACC_MEM_LO S.slots.specs + 8).toNat = _ + 8 := u64_add_toNat_noWrap (b := 8) (show (afterAccsPtr ACC_MEM_LO S.slots.specs).toNat + 8 < _ by omega)
+  rw [hp, u64_add_toNat_noWrap (by omega)]; omega
+
+/-- The syscall that finds a program address, with the seeds decoded: it finds none, or it stores the address and the bump. -/
+def Pda (S : Prefix n c ms sg ix pid) (H : VerifyCpiHandler) (hl : n ≤ ms.length) (m : SolanaM UInt64) (t : SvmState) (ws : List (Wr n)) (room : Nat)
+    (p : Ptr) (ka kb : Nat) (seeds : List UInt8) : Prop :=
+  (¬ (pda seeds pid).isSome = true → m t = .ok 1 t) ∧
+  ((pda seeds pid).isSome = true → ∃ t₁ t', m t = .ok 0 t' ∧ At S H hl ws room t' ∧ Moved (p.toNat + kb) 1 t t₁ ∧ Moved (p.toNat + ka) 32 t₁ t' ∧
+    Cell t' p ka (pubkeyToBytes (pdaKey seeds pid)) ∧ Cell t' p kb [pdaBump seeds pid])
+
+theorem kept_write (s : SvmState) (a : UInt64) (bs : List UInt8) : Kept s (s.writeBytes a bs) ∧ (s.writeBytes a bs).slot = s.slot ∧ (s.writeBytes a bs).stackSp = s.stackSp := by
+  induction bs generalizing s a with
+  | nil => exact ⟨⟨_, _, _, rfl⟩, rfl, rfl⟩
+  | cons b bs ih => obtain ⟨k, x, y⟩ := ih (s.writeU8 a b) (a + 1); exact ⟨.trans ⟨_, _, _, rfl⟩ k, x, y⟩
+
+theorem pda_step (table cnt prog out bump : Ptr) (h : At S H hl ws room t) {p o oa ob : Ptr} {size k m ka kb : Nat} {seeds : List UInt8} (b : Buf t p size)
+    (dec : decodeSignerSeedGroup t.mem (p + UInt64.ofNat k) m = some seeds) (hp : table = p + o) (hk : o.toNat = k)
+    (few : (cnt.toNat == m && Nat.ble (m + 1) 16 && k % 8 == 0 && Nat.ble k size) = true) (hprog : prog = S.slots.progIdPtr + 0)
+    (hoa : out = p + oa) (hka : oa.toNat = ka) (hob : bump = p + ob) (hkb : ob.toNat = kb) (fa : ka + 32 ≤ size) (fb : kb + 1 ≤ size) (off : kb + 1 ≤ ka ∨ ka + 32 ≤ kb) :
+    Pda S H hl (sysTryFindProgramAddress table cnt prog out bump) t ws room p ka kb seeds := by
+  simp only [Bool.and_eq_true, beq_iff_eq, Nat.ble_eq] at few
+  obtain ⟨⟨⟨hm, h16⟩, al⟩, fk⟩ := few
+  rw [u64_add_0] at hprog
+  obtain ⟨et, w⟩ := b.nat (o := k) fk
+  obtain ⟨ea, _⟩ := b.nat (o := ka) (by omega)
+  obtain ⟨eb, _⟩ := b.nat (o := kb) (by omega)
+  have pz : p.toNat ≠ 0 := fun e => b.2.2.2 (UInt64.toNat_inj.mp e)
+  have nz {q : Ptr} (z : q.toNat ≠ 0) : q ≠ 0 := fun e => z (by rw [e]; rfl)
+  have progNz : prog ≠ 0 := nz (by
+    have a := after_nat S
+    have p := ixp_nat S
+    have : 0 < STACK_MEM_HI.toNat := by decide
+    rw [hprog, show S.slots.progIdPtr.toNat = (afterAccsPtr ACC_MEM_LO S.slots.specs).toNat + (8 + ix.size) from by
+      change ((ixs S).ptr + UInt64.ofNat ix.size).toNat = _
+      rw [u64_add_ofNat_toNat_noWrap (by omega)]; omega]
+    omega)
+  have ep : t.readBytes prog 32 = pubkeyToBytes pid := by
+    rw [hprog]; exact (memReadBytes_32_eq_pubkeyToBytes ..).trans (congrArg _ (key_program h))
+  have et' := at_off hp hk
+  have eo := at_off hoa hka
+  have ebp := at_off hob hkb
+  have dec' : decodeSignerSeedGroup t.mem table cnt.toNat = some seeds := by rw [et', hm]; exact dec
+  have lt : cnt < MAX_PDA_SEEDS := by rw [UInt64.lt_iff_toNat_lt, hm]; exact h16
+  have tz : table ≠ 0 := nz (by rw [et', et]; omega)
+  have ta : table.toNat % 8 = 0 := by rw [et', et]; have := b.2.2.1; omega
+  have run : sysTryFindProgramAddress table cnt prog out bump t = applyPdaResult out bump t (pda seeds pid) := by
+    have c1 : (prog == 0 || decide (cnt > MAX_PDA_SEEDS) || (cnt != 0 && (table == 0 || table.toNat % 8 != 0))) = false := by
+      have : ¬ cnt > MAX_PDA_SEEDS := fun g => absurd (UInt64.lt_trans lt g) (UInt64.lt_irrefl _)
+      simp [progNz, tz, ta, this]
+    have c2 : (cnt == MAX_PDA_SEEDS) = false := beq_false_of_ne (UInt64.ne_of_lt lt)
+    unfold sysTryFindProgramAddress
+    rw [c1, dec']
+    simp only [Bool.false_eq_true, ↓reduceIte, c2]
+    rw [tryFindPdaDecoded, ep, ← pda_eq]
+  refine ⟨fun x => ?_, fun x => ?_⟩
+  · rw [run, Option.not_isSome_iff_eq_none.mp x]; rfl
+  · obtain ⟨⟨digest, bm⟩, e⟩ := Option.isSome_iff_exists.mp x
+    have len := pda_len e
+    have key := pda_key e
+    have bmp := pda_bump e
+    have go : applyPdaResult out bump t (some (digest, bm)) = .ok 0 ((t.writeU8 bump bm).writeBytes out digest) := by
+      have a1 : out ≠ 0 := nz (by rw [eo, ea]; omega)
+      have a2 : bump ≠ 0 := nz (by rw [ebp, eb]; omega)
+      have a3 : (decide (out.toNat ≤ bump.toNat) && decide (bump.toNat < out.toNat + 32)) = false := by
+        rw [eo, ebp, ea, eb, Bool.and_eq_false_iff, decide_eq_false_iff_not, decide_eq_false_iff_not]; omega
+      unfold applyPdaResult
+      simp only [beq_false_of_ne a1, beq_false_of_ne a2, a3, Bool.false_or, Bool.false_eq_true, ↓reduceIte]
+    have wr1 (a : UInt64) (na : a ≠ bump) : (t.writeU8 bump bm).mem a = t.mem a := ite_eq_right (by simpa using na)
+    have wr2 (a : UInt64) (na : a.toNat < out.toNat ∨ out.toNat + 32 ≤ a.toNat) : ((t.writeU8 bump bm).writeBytes out digest).mem a = (t.writeU8 bump bm).mem a :=
+      SvmState.writeBytes_mem_outside _ _ _ _ (by rw [len, eo, ea]; omega) (by rw [len]; exact na)
+    obtain ⟨k1, k2, k3⟩ := kept_write (t.writeU8 bump bm) out digest
+    have top := b.2.1
+    have sp := b.1
+    rw [key, bmp]
+    refine ⟨t.writeU8 bump bm, (t.writeU8 bump bm).writeBytes out digest, by rw [run, e]; exact go, ?_, ⟨Nat.le_refl _, ?_⟩, ⟨by rw [k3]; exact Nat.le_refl _, ?_⟩, ?_, ?_⟩
+    · refine h.stack (fun a na => ?_) (.trans ⟨_, _, _, rfl⟩ k1) k2 (by rw [k3]; exact h.sp)
+      have hi : ¬ a.toNat < STACK_MEM_HI.toNat := fun x => na (.inl x)
+      rw [wr2 a (by rw [eo, ea]; omega), wr1 a (fun x => hi (by rw [x, ebp, eb]; omega))]
+    · intro a _ _ na
+      exact wr1 a (fun x => na (by rw [x, ebp, eb]; omega))
+    · intro a _ _ na
+      exact wr2 a (by rw [eo, ea]; omega)
+    · have w := SvmState.readBytes_writeBytes_same (t.writeU8 bump bm) out digest (by rw [len, eo, ea]; omega)
+      unfold Cell
+      rw [len] at w ⊢
+      rw [← eo]; exact w
+    · change [((t.writeU8 bump bm).writeBytes out digest).mem (p + UInt64.ofNat kb)] = [bm]
+      rw [← ebp, wr2 bump (by rw [ebp, eb, eo, ea]; omega)]
+      exact congrArg (· :: []) (ite_eq_left (by simp))
+theorem bind_pda {m : SolanaM UInt64} {f : UInt64 → SolanaM Unit} {p : Ptr} {ka kb : Nat} {seeds : List UInt8} {T' : Res n} (r : Pda S H hl m t ws room p ka kb seeds)
+    (yes : (pda seeds pid).isSome = true → ∀ t₁ t', At S H hl ws room t' → Moved (p.toNat + kb) 1 t t₁ → Moved (p.toNat + ka) 32 t₁ t' →
+      Cell t' p ka (pubkeyToBytes (pdaKey seeds pid)) → Cell t' p kb [pdaBump seeds pid] → Sim S H hl (f 0 t') T)
+    (no : ¬ (pda seeds pid).isSome = true → Sim S H hl (f 1 t) T') :
+    Sim S H hl ((m >>= f) t) (if (pda seeds pid).isSome = true then T else T') := by
+  by_cases x : (pda seeds pid).isSome = true
+  · obtain ⟨t₁, t', e, a, m1, m2, c1, c2⟩ := r.2 x
+    rw [ite_eq_left x, CheckedDispatch.bind_ok e]; exact yes x t₁ t' a m1 m2 c1 c2
+  · rw [ite_eq_right x, CheckedDispatch.bind_ok (r.1 x)]; exact no x
+
 /-- A step that either returns `v` or stops with `e`, in the same state. -/
-theorem bind_if (r : m t = if C then .ok v t else .err e t) (k : C → Sim S hl (f v t) T) :
-    Sim S hl ((m >>= f) t) (if C then T else .err e) := by
-  show Sim S hl (match m t with | .ok a s => f a s | .err e s => .err e s) _
+theorem bind_if (r : m t = if C then .ok v t else .err e t) (k : C → Sim S H hl (f v t) T) :
+    Sim S H hl ((m >>= f) t) (if C then T else .err e) := by
+  show Sim S H hl (match m t with | .ok a s => f a s | .err e s => .err e s) _
   rw [r]; by_cases hc : C
   · rw [ite_eq_left hc, ite_eq_left hc]; exact k hc
   · rw [ite_eq_right hc, ite_eq_right hc]; exact ⟨t, rfl⟩
@@ -612,13 +1049,13 @@ theorem require_if {b : Bool} (hb : (b = true) = C) : SolanaM.require b e t = if
   · rw [ite_eq_left rfl]; rfl
 theorem require_ok {b : Bool} (hb : (b = true) = True) : SolanaM.require b e t = .ok () t := by
   simp only [eq_iff_iff, iff_true] at hb; subst hb; rfl
-theorem split_if {D : Prop} [Decidable D] {a b : SolanaM Unit} (hb : D = C) (k : C → Sim S hl (a t) T)
-    (k' : ¬ C → Sim S hl (b t) T') : Sim S hl ((if D then a else b) t) (if C then T else T') := by
+theorem split_if {D : Prop} [Decidable D] {a b : SolanaM Unit} (hb : D = C) (k : C → Sim S H hl (a t) T)
+    (k' : ¬ C → Sim S H hl (b t) T') : Sim S H hl ((if D then a else b) t) (if C then T else T') := by
   subst hb; split
   · exact k ‹_›
   · exact k' ‹_›
-theorem split_bind {D : Prop} [Decidable D] {a b : SolanaM α} (hb : D = C) (k : C → Sim S hl ((a >>= f) t) T)
-    (k' : ¬ C → Sim S hl ((b >>= f) t) T') : Sim S hl (((if D then a else b) >>= f) t) (if C then T else T') := by
+theorem split_bind {D : Prop} [Decidable D] {a b : SolanaM α} (hb : D = C) (k : C → Sim S H hl ((a >>= f) t) T)
+    (k' : ¬ C → Sim S H hl ((b >>= f) t) T') : Sim S H hl (((if D then a else b) >>= f) t) (if C then T else T') := by
   subst hb; split
   · exact k ‹_›
   · exact k' ‹_›
@@ -631,8 +1068,8 @@ theorem val_if {D : Prop} [Decidable D] {a b : SolanaM α} {u w : α} (hb : D = 
   · exact hb' ‹_›
 /-- A join point: both sides only choose the value that the rest `J` starts with. -/
 theorem join {D : Prop} [Decidable D] {a b : SolanaM α} {J : α → SolanaM Unit} {u w : α} (hb : D = C) (ha : C → a t = .ok u t)
-    (hb' : ¬ C → b t = .ok w t) (k : Sim S hl (J (if C then u else w) t) T) :
-    Sim S hl ((if D then a >>= J else b >>= J) t) T := by
+    (hb' : ¬ C → b t = .ok w t) (k : Sim S H hl (J (if C then u else w) t) T) :
+    Sim S H hl ((if D then a >>= J else b >>= J) t) T := by
   have e : (if D then a >>= J else b >>= J) t = J (if C then u else w) t := by
     subst hb; split
     · exact val_run (ha ‹_›)
@@ -641,16 +1078,16 @@ theorem join {D : Prop} [Decidable D] {a b : SolanaM α} {J : α → SolanaM Uni
 theorem val_bind {m : SolanaM β} {f : β → SolanaM α} {u : β} (r : m t = .ok u t) (k : f u t = .ok v t) : (m >>= f) t = .ok v t := by
   show (match m t with | .ok a s => f a s | .err e s => .err e s) = _
   rw [r]; exact k
-theorem assoc {m : SolanaM β} {g : β → SolanaM α} (k : Sim S hl ((m >>= fun a => g a >>= f) t) T) :
-    Sim S hl (((m >>= g) >>= f) t) T := by
+theorem assoc {m : SolanaM β} {g : β → SolanaM α} (k : Sim S H hl ((m >>= fun a => g a >>= f) t) T) :
+    Sim S H hl (((m >>= g) >>= f) t) T := by
   rw [solanaM_bind_assoc]; exact k
-theorem unit_right {m : SolanaM Unit} (k : Sim S hl ((m >>= fun _ => pure ()) t) T) : Sim S hl (m t) T := by
+theorem unit_right {m : SolanaM Unit} (k : Sim S H hl ((m >>= fun _ => pure ()) t) T) : Sim S H hl (m t) T := by
   rwa [show (m >>= fun _ => pure ()) = m from solanaM_bind_pure m] at k
-theorem ends (h : At S hl ws room t) : Sim S hl ((pure () : SolanaM Unit) t) (.done ws) := ⟨t, room, rfl, h⟩
-theorem fails : Sim S hl (SolanaM.fail (α := Unit) e t) (.err e) := ⟨t, rfl⟩
-theorem bind_fails : Sim S hl ((SolanaM.fail (α := α) e >>= f) t) (.err e) := ⟨t, rfl⟩
-theorem stops {m : Ptr → SolanaM Unit} {p : Ptr} {size : Nat} {cells : List (Nat × UInt64)} (h : At S hl ws room t)
-    (k : Stk t p size cells) (r : callRoom ≤ room) : Sim S hl (m p t) (.call ws cells m) := ⟨t, room, p, rfl, h, r, size, k⟩
+theorem ends (h : At S H hl ws room t) : Sim S H hl ((pure () : SolanaM Unit) t) (.done ws) := ⟨t, room, rfl, h⟩
+theorem fails : Sim S H hl (SolanaM.fail (α := Unit) e t) (.err e) := ⟨t, rfl⟩
+theorem bind_fails : Sim S H hl ((SolanaM.fail (α := α) e >>= f) t) (.err e) := ⟨t, rfl⟩
+theorem stops {m : Ptr → SolanaM Unit} {p : Ptr} {size : Nat} {cells : List (Nat × UInt64)} (h : At S H hl ws room t)
+    (k : Stk t p size cells) (r : callRoom ≤ room) : Sim S H hl (m p t) (.call ws cells m) := ⟨t, room, p, rfl, h, r, size, k⟩
 theorem mulDiv_if (a b d : UInt64) : Math.mulDiv64 a b d t = if d ≠ 0 ∧ a.toNat * b.toNat / d.toNat < 2 ^ 64 then
     .ok (UInt64.ofNat (a.toNat * b.toNat / d.toNat)) t else .err Err.arithmeticOverflow t := Math.mulDiv64_eval a b d t
 end Rules
@@ -727,13 +1164,14 @@ theorem slot_reads (S : Prefix n c ms sg ix pid) {t : SvmState} {j : Nat} (hj : 
   dsimp only
   rw [b, ← key]
 
-theorem At.encodes (h : At S hl ws room t) :
+theorem Mem.encodes {lo : UInt64} (low : lo.toNat ≤ ACC_MEM_LO.toNat) (h : Mem S hl lo ws t) :
     Contract.Encodes c ⟨pid, ms, sg⟩ ((con (inp c ms sg ix pid hl) ws).apply c.acctOrEmpty) t := by
   intro j hj _ _ isDup
   have nd : S.slots.nonDup ⟨j, hj⟩ = true := by
     change (!_) = true
     rw [Bool.not_eq_true']; exact isDup
-  obtain ⟨lo, hi, d⟩ := slot_nat S hj nd
+  obtain ⟨_, hi, d⟩ := slot_nat S hj nd
+  have lo' := slot_lo S hj nd
   have hdr : AccMemUnchanged S.slots.sPre t (S.slots.slotPtr j) 88 := fun a ha => by
     have e88 : (88 : UInt64).toNat = 88 := rfl
     obtain ⟨h1, h2⟩ := ha
@@ -763,7 +1201,7 @@ def TxDoes (c : Chain) (ms : List TxAccMeta) (sg : List Pubkey) (ix : ByteArray)
       (executeChainTxn c pid prog ms sg ix).accts = (con (inp c ms sg ix pid hl) ws).commit ⟨pid, ms, sg⟩ c
   | .call _ _ _ => True
 
-theorem tx_does {prog : Ptr → SolanaM Unit} {T : Res n} (sim : Sim S hl (prog ACC_MEM_LO (S.slots.sPreCpi defaultCpiHandler)) T) :
+theorem tx_does {prog : Ptr → SolanaM Unit} {T : Res n} (sim : Sim S H hl (prog ACC_MEM_LO (S.slots.sPreCpi defaultCpiHandler)) T) :
     TxDoes c ms sg ix pid hl prog T := by
   rw [show S.slots.sPreCpi defaultCpiHandler = serializeTx c ms sg ix pid from serializeTxWithCpi_default ..] at sim
   cases T with
@@ -776,13 +1214,13 @@ theorem tx_does {prog : Ptr → SolanaM Unit} {T : Res n} (sim : Sim S hl (prog 
     obtain ⟨t, room, r, h⟩ := sim
     unfold TxDoes executeChainTxn
     dsimp only
-    rw [r]; exact ⟨rfl, h.ok, Contract.commit_eq (s := ⟨pid, ms, sg⟩) h.encodes⟩
+    rw [r]; exact ⟨rfl, h.ok, Contract.commit_eq (s := ⟨pid, ms, sg⟩) (h.toMem.encodes (by decide))⟩
   | call => trivial
 
 /-! ### Raw forms used by the reader: any pointer expression that equals base + offset, offsets as plain numbers -/
 
 section Raw
-variable (h : At S hl ws room t) (i : Fin n) {p q : UInt64} {k : Nat} (hp : p = dataPtr (slotp S i) + q) (hk : q.toNat = k)
+variable (h : At S H hl ws room t) (i : Fin n) {p q : UInt64} {k : Nat} (hp : p = dataPtr (slotp S i) + q) (hk : q.toNat = k)
 include h hp hk
 theorem raw_8 {v : UInt8} (fit : k + 1 ≤ ((inp c ms sg ix pid hl).acct i).data.size)
     (hv : byteArrayRead (dat ((inp c ms sg ix pid hl).acct i).data i ws) k = v) : rawLoadU8 p t = .ok v t := by
@@ -799,15 +1237,15 @@ theorem raw_key {v : Pubkey} (fit : k + 32 ≤ ((inp c ms sg ix pid hl).acct i).
 variable (wr : (inp c ms sg ix pid hl).writable i = true) (own : ((inp c ms sg ix pid hl).acct i).owner = pid)
 include wr own
 theorem raw_st8 (v : UInt8) (fit : k + 1 ≤ ((inp c ms sg ix pid hl).acct i).data.size) :
-    Eff S hl (rawStoreU8 p v) t () (⟨i, k, [v]⟩ :: ws) room := by subst hp hk; exact st_8 h i q wr own v fit
+    Eff S H hl (rawStoreU8 p v) t () (⟨i, k, [v]⟩ :: ws) room := by subst hp hk; exact st_8 h i q wr own v fit
 theorem raw_st32 (v : UInt32) (fit : k + 4 ≤ ((inp c ms sg ix pid hl).acct i).data.size) :
-    Eff S hl (rawStoreU32 p v) t () (⟨i, k, u32ToLeBytes v⟩ :: ws) room := by subst hp hk; exact st_32 h i q wr own v fit
+    Eff S H hl (rawStoreU32 p v) t () (⟨i, k, u32ToLeBytes v⟩ :: ws) room := by subst hp hk; exact st_32 h i q wr own v fit
 theorem raw_st64 (v : UInt64) (fit : k + 8 ≤ ((inp c ms sg ix pid hl).acct i).data.size) :
-    Eff S hl (rawStoreU64 p v) t () (⟨i, k, u64ToLeBytes v⟩ :: ws) room := by subst hp hk; exact st_64 h i q wr own v fit
+    Eff S H hl (rawStoreU64 p v) t () (⟨i, k, u64ToLeBytes v⟩ :: ws) room := by subst hp hk; exact st_64 h i q wr own v fit
 end Raw
 
 section RawIx
-variable (h : At S hl ws room t) {p q : UInt64} {k : Nat} (hp : p = afterAccsPtr ACC_MEM_LO S.slots.specs + 8 + q) (hk : q.toNat = k)
+variable (h : At S H hl ws room t) {p q : UInt64} {k : Nat} (hp : p = afterAccsPtr ACC_MEM_LO S.slots.specs + 8 + q) (hk : q.toNat = k)
 include h hp hk
 theorem raw_ix8 {v : UInt8} (fit : k + 1 ≤ ix.size) (hv : byteArrayRead ix k = v) : rawLoadU8 p t = .ok v t := by
   subst hp hk hv; exact rd_ix8 h q fit
@@ -848,10 +1286,10 @@ theorem ix_len (S : Prefix n c ms sg ix pid) :
     rawLoadU64 (afterAccsPtr ACC_MEM_LO S.slots.specs) (S.slots.sPreCpi cpi) = .ok (UInt64.ofNat ix.size) (S.slots.sPreCpi cpi) :=
   congrArg (SvmStep.ok · _) (S.slots.validInputWithCpi cpi).ixLenEq
 
-theorem run_eq {m m' : SolanaM Unit} {T : Res n} (e : m = m') (k : Sim S hl (m' t) T) : Sim S hl (m t) T := e ▸ k
-theorem run_congr {γ : Type} {a b : γ} (e : a = b) (f : γ → SolanaM Unit) {T : Res n} (k : Sim S hl (f b t) T) : Sim S hl (f a t) T := e ▸ k
+theorem run_eq {m m' : SolanaM Unit} {T : Res n} (e : m = m') (k : Sim S H hl (m' t) T) : Sim S H hl (m t) T := e ▸ k
+theorem run_congr {γ : Type} {a b : γ} (e : a = b) (f : γ → SolanaM Unit) {T : Res n} (k : Sim S H hl (f b t) T) : Sim S H hl (f a t) T := e ▸ k
 theorem require_no {b : Bool} {e : UInt64} {f : Unit → SolanaM Unit} (hb : (b = true) = False) :
-    Sim S hl ((SolanaM.require b e >>= f) t) (.err e) := by
+    Sim S H hl ((SolanaM.require b e >>= f) t) (.err e) := by
   cases b
   · exact ⟨t, rfl⟩
   · simp at hb
@@ -897,7 +1335,7 @@ theorem first_again (b : AgaveTxBounds c ms sg ix) : ∀ N, StrictInput.Aliased 
     · obtain ⟨j, l, h⟩ := first_again b N u; exact ⟨j, Nat.lt_succ_of_lt l, h⟩
 
 theorem again_no (S : Prefix n c ms sg ix pid) {cpi : VerifyCpiHandler} {j : Nat} (a : Again S j) {f : Unit → SolanaM Unit} {hl : n ≤ ms.length} {e : UInt64} :
-    Sim S hl ((AccountView.requireNonDup (S.slots.slotPtr j) e >>= f) (S.slots.sPreCpi cpi)) (.err e) := ⟨_, fails_bind (requireNonDup_rejects_dup_preserves_state _ _ _ a)⟩
+    Sim S H hl ((AccountView.requireNonDup (S.slots.slotPtr j) e >>= f) (S.slots.sPreCpi cpi)) (.err e) := ⟨_, fails_bind (requireNonDup_rejects_dup_preserves_state _ _ _ a)⟩
 /-- The marker of a repeated account, read by hand: something else than the marker of a new one. -/
 theorem again_raw (S : Prefix n c ms sg ix pid) {cpi : VerifyCpiHandler} {j : Nat} {p q : UInt64} (hp : p = S.slots.slotPtr j + q) (hq : q.toNat = 0) :
     rawLoadU8 p (S.slots.sPreCpi cpi) = .ok (S.slots.sPre.mem (S.slots.slotPtr j)) (S.slots.sPreCpi cpi) := by
@@ -919,7 +1357,7 @@ def Errs (T : Res n) : Prop := ∃ e, T = .err e
 theorem errs_err {e : UInt64} : Errs (.err e : Res n) := ⟨e, rfl⟩
 theorem errs_ite {C : Prop} [Decidable C] {T T' : Res n} (a : Errs T) (b : Errs T') : Errs (if C then T else T') := by split <;> assumption
 /-- A run that only has error leaves. -/
-theorem refused {S : Prefix n c ms sg ix pid} {hl : n ≤ ms.length} {r : SvmStep Unit} {T : Res n} (h : Errs T) (s : Sim S hl r T) : ∃ e t, r = .err e t := by
+theorem refused {S : Prefix n c ms sg ix pid} {hl : n ≤ ms.length} {r : SvmStep Unit} {T : Res n} (h : Errs T) (s : Sim S H hl r T) : ∃ e t, r = .err e t := by
   obtain ⟨e, rfl⟩ := h; exact ⟨e, s⟩
 /-- Too few accounts, or a repeated one among the first `N`: all of these end in an error. -/
 theorem split_refused {N : Nat} {P : Prop} (b : AgaveTxBounds c ms sg ix) (a : ms.length < N → P)

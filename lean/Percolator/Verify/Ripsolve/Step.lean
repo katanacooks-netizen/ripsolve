@@ -20,7 +20,7 @@ theorem wr_congr {n : Nat} {i : Fin n} {o : Nat} {v w : UInt64} {ws vs : List (W
 
 theorem ran {c : Chain} {ms : List TxAccMeta} {sg : List Pubkey} {ix : ByteArray} {pid : Pubkey} {n : Nat}
     {S : StrictInput.Prefix n c ms sg ix pid} {hl : n ≤ ms.length} {prog : Ptr → SolanaM Unit} {T : Res n} {En : Prop} {W : List (Wr n)}
-    (sim : Sim S hl (prog ACC_MEM_LO (S.slots.sPreCpi defaultCpiHandler)) T) (h : Rule En W T) :
+    (sim : Sim S defaultCpiHandler hl (prog ACC_MEM_LO (S.slots.sPreCpi defaultCpiHandler)) T) (h : Rule En W T) :
     (Contract.succeeded (prog ACC_MEM_LO (serializeTxWithCpi c ms sg ix pid defaultCpiHandler)) = true ↔ En) ∧
     (En → (executeChainTxn c pid prog ms sg ix).accts = (con (inp c ms sg ix pid hl) W.reverse).commit ⟨pid, ms, sg⟩ c) ∧
     (¬ En → (executeChainTxn c pid prog ms sg ix).accts = c.accts) := by
@@ -49,7 +49,7 @@ theorem step_of {n : Nat} {prog : Ptr → SolanaM Unit} {op : UInt8} {En : Query
     {W : Query.Inputs (Fin n) → Chain → List (Wr n)}
     (T : Chain → (ms : List TxAccMeta) → List Pubkey → ByteArray → Pubkey → n ≤ ms.length → Res n)
     (reads : ∀ c ms sg ix pid hl (S : StrictInput.Prefix n c ms sg ix pid) (cpi : VerifyCpiHandler), byteArrayRead ix 0 = op →
-      Sim S hl (prog ACC_MEM_LO (S.slots.sPreCpi cpi)) (T c ms sg ix pid hl))
+      Sim S cpi hl (prog ACC_MEM_LO (S.slots.sPreCpi cpi)) (T c ms sg ix pid hl))
     (refuses : ∀ c ms sg ix pid (_ : AgaveTxBounds c ms sg ix) (cpi : VerifyCpiHandler), byteArrayRead ix 0 = op →
       (ms.length < n ∨ n ≤ ms.length ∧ StrictInput.Aliased n ms) → ∃ e t, prog ACC_MEM_LO (serializeTxWithCpi c ms sg ix pid cpi) = .err e t)
     (rule : ∀ c ms sg ix pid (hl : n ≤ ms.length), AgaveTxBounds c ms sg ix → 0 < ix.size → byteArrayRead ix 0 = op →
@@ -177,6 +177,7 @@ elab "check_enabled" : tactic => Tactic.withMainContext do
       if ← isProp e then if (← synthInstance? (.app (mkConst ``Decidable) e)).isNone then if let some e' ← unfoldDefinition? e then return .visit e'
     return .continue)
   Tactic.replaceMainGoal [← g.change t]
+  if (t.find? fun e => e.isConstOf ``pdaKey || e.isConstOf ``pdaBump || e.isConstOf ``pda).isSome then Tactic.evalTactic (← `(tactic| simp only [pdaKey, pdaBump, pda_eq]))
   Tactic.evalTactic (← `(tactic| decide +kernel))
 end Follow
 
