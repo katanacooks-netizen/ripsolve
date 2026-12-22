@@ -9,7 +9,7 @@ open LeanSVM LeanSVM.Verify LeanSVM.Verify.HandlerContract LeanSVM.Verify.Constr
 def Rule {n : Nat} (En : Prop) (W : List (Wr n)) : Res n → Prop
   | .err _ => ¬ En
   | .done ws => En ∧ ws = W.reverse
-  | .call .. => False
+  | .call .. | .fails => False
 theorem rule_ite {n : Nat} {En : Prop} {W : List (Wr n)} {C : Prop} [Decidable C] {A B : Res n} (a : C → Rule En W A) (b : ¬ C → Rule En W B) :
     Rule En W (if C then A else B) := by
   split
@@ -34,7 +34,7 @@ theorem ran {c : Chain} {ms : List TxAccMeta} {sg : List Pubkey} {ix : ByteArray
     obtain ⟨t, room, r, -⟩ := sim
     change prog ACC_MEM_LO (serializeTxWithCpi c ms sg ix pid defaultCpiHandler) = _ at r
     rw [r]; exact ⟨⟨fun _ => h.1, fun _ => rfl⟩, fun _ => h.2 ▸ d.2.2, fun e => absurd h.1 e⟩
-  | call => exact h.elim
+  | call | fails => exact h.elim
 
 theorem wide_ix {c : Chain} {ms : List TxAccMeta} {sg : List Pubkey} {ix : ByteArray} (b : AgaveTxBounds c ms sg ix) : (UInt64.ofNat ix.size).toNat = ix.size := by
   have := b.2.2; rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
@@ -109,7 +109,7 @@ def field (v w : Expr) : MetaM (Option (Expr × Expr × Expr)) := do
 
 /-- What the leaves need to know about the transaction. -/
 def setup (c ms sg ix pid hl op after : Expr) (n : Nat) (b : Expr) : MetaM Ctx := do
-  let thms ← (simpNames ++ [``u32_eq, ``ite_prop, ``dat_size]).foldlM (fun (s : SimpTheorems) n => s.addConst n) {}
+  let thms ← (simpNames ++ [``or_true, ``true_or, ``or_false, ``false_or, ``u32_eq, ``ite_prop, ``dat_size]).foldlM (fun (s : SimpTheorems) n => s.addConst n) {}
   let ctx ← Simp.mkContext (simpTheorems := #[thms]) (congrTheorems := ← getSimpCongrTheorems)
   let keys ← (Array.range n).mapM fun i => do
     let lt ← mkAppM ``Nat.lt_of_lt_of_le #[mkApp3 (Lean.mkConst ``Nat.le_of_ble_eq_true) (mkRawNatLit (i + 1)) (mkRawNatLit n) rflTrue, hl]
@@ -123,6 +123,8 @@ def setup (c ms sg ix pid hl op after : Expr) (n : Nat) (b : Expr) : MetaM Ctx :
 def stepWith (nm : Ident) (expected : Expr) (finish : Array Expr → Ctx → Expr → Expr → Expr → Array (Leaf × Expr) → TermElabM Unit) : TermElabM Expr := do
     let tree ← realizeGlobalConstNoOverload (mkIdent (nm.getId ++ `tree))
     let refuses := Lean.mkConst (tree.getPrefix ++ `refuses)
+    if let some (.defnInfo d) := (← getEnv).find? (tree.getPrefix ++ `accepts) then
+      if let .lit (.strVal why) := d.value then throwError "no rejection lemma: {why}"
     let expected ← instantiateMVars expected
     let T0 := Lean.mkConst tree
     let part ← elabTermEnsuringType (← `(step_of $(mkIdent tree) $(mkIdent (tree.getPrefix ++ `reads)) $(mkIdent refuses.constName!) ?rule)) expected

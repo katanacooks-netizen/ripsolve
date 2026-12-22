@@ -67,6 +67,7 @@ if os.path.exists(z): os.remove(z)
 r=subprocess.run(['target/release/ripsolve','prove',a,z],capture_output=True,text=True,timeout=400,env={**os.environ,'RIPSOLVE_UNCHECKED':'1'}); out=r.stdout+r.stderr
 if more and not re.match(rf'ok {re.escape(T)} ',out): print(out)
 if 'in its order' in out: stop('false',said(lean('why',tool(s[:i])+f'open Ripsolve.Any.Follow in\n#writes {k} {en} {ef}\n'+s[end:])[0],'WHY') or out[:600])
+if 'no rejection lemma: ' in out: stop('gap','no rejection lemma: '+out.split('no rejection lemma: ',1)[1].split('\n')[0][:400])
 if not os.path.exists(z): stop('invalid',out[:900])
 mine,_,reach=out.partition(' reach'); at=lambda t:re.search(r'^\s*at (.*)$',t,re.M); m=at(mine)
 if out.startswith('false') and m:

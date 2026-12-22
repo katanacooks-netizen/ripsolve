@@ -18,6 +18,8 @@ inductive Res (n : Nat) where
   | err (e : UInt64)
   | done (ws : List (Wr n))
   | call (ws : List (Wr n)) (cells : List (Nat × UInt64)) (m : Ptr → SolanaM Unit)
+  /-- some error; only used to prove that wrong account lists are refused -/
+  | fails
 
 /-- Bytes of account `i` after `ws` (newest first). -/
 def dat {n : Nat} (d : ByteArray) (i : Fin n) : List (Wr n) → ByteArray
@@ -74,6 +76,7 @@ def Sim (S : Prefix n c ms sg ix pid) (H : VerifyCpiHandler) (hl : n ≤ ms.leng
   | .err e => ∃ t, r = .err e t
   | .done ws => ∃ t room, r = .ok () t ∧ At S H hl ws room t
   | .call ws cells m => ∃ t room p, r = m p t ∧ At S H hl ws room t ∧ callRoom ≤ room ∧ ∃ size, Stk t p size cells
+  | .fails => ∃ e t, r = .err e t
 
 variable {S : Prefix n c ms sg ix pid} {hl : n ≤ ms.length} {H : VerifyCpiHandler} {ws : List (Wr n)} {room : Nat} {t : SvmState}
 
@@ -1199,7 +1202,7 @@ def TxDoes (c : Chain) (ms : List TxAccMeta) (sg : List Pubkey) (ix : ByteArray)
   | .done ws => Contract.succeeded (prog ACC_MEM_LO (serializeTx c ms sg ix pid)) = true ∧
       (∀ w ∈ ws, w.Ok (inp c ms sg ix pid hl)) ∧
       (executeChainTxn c pid prog ms sg ix).accts = (con (inp c ms sg ix pid hl) ws).commit ⟨pid, ms, sg⟩ c
-  | .call _ _ _ => True
+  | .call _ _ _ | .fails => True
 
 theorem tx_does {prog : Ptr → SolanaM Unit} {T : Res n} (sim : Sim S H hl (prog ACC_MEM_LO (S.slots.sPreCpi defaultCpiHandler)) T) :
     TxDoes c ms sg ix pid hl prog T := by
@@ -1215,7 +1218,7 @@ theorem tx_does {prog : Ptr → SolanaM Unit} {T : Res n} (sim : Sim S H hl (pro
     unfold TxDoes executeChainTxn
     dsimp only
     rw [r]; exact ⟨rfl, h.ok, Contract.commit_eq (s := ⟨pid, ms, sg⟩) (h.toMem.encodes (by decide))⟩
-  | call => trivial
+  | call | fails => trivial
 
 /-! ### Raw forms used by the reader: any pointer expression that equals base + offset, offsets as plain numbers -/
 
@@ -1298,7 +1301,6 @@ theorem first_ptr (S : Prefix n c ms sg ix pid) : Input.firstAccount ACC_MEM_LO 
 theorem add_off {a b B o : UInt64} (h : a = B + o) : a + b = B + (o + b) := by rw [h, u64_add_assoc]
 
 section Refusals
-variable {c : Chain} {ms : List TxAccMeta} {sg : List Pubkey} {ix : ByteArray} {pid : Pubkey} {n : Nat}
 /-! ### Account lists that a program refuses: too short, or a repeated account among the first `n` -/
 
 /-- Any bounded transaction can be read with no premise on its accounts. -/
@@ -1334,13 +1336,50 @@ theorem first_again (b : AgaveTxBounds c ms sg ix) : ∀ N, StrictInput.Aliased 
       · exact m
     · obtain ⟨j, l, h⟩ := first_again b N u; exact ⟨j, Nat.lt_succ_of_lt l, h⟩
 
-theorem again_no (S : Prefix n c ms sg ix pid) {cpi : VerifyCpiHandler} {j : Nat} (a : Again S j) {f : Unit → SolanaM Unit} {hl : n ≤ ms.length} {e : UInt64} :
-    Sim S H hl ((AccountView.requireNonDup (S.slots.slotPtr j) e >>= f) (S.slots.sPreCpi cpi)) (.err e) := ⟨_, fails_bind (requireNonDup_rejects_dup_preserves_state _ _ _ a)⟩
+/-- The first account repeats none. -/
+theorem again_zero (S : Prefix n c ms sg ix pid) (l : 0 < ms.length) {P : Prop} (a : Again S 0) : P :=
+  absurd ((Prefix.facts (⟨S.bounds, by cases ms with | nil => simp | cons m l => simp⟩ : Prefix 1 c ms sg ix pid) 0 l Nat.one_pos).marker) a
+
+/-- The slot after the first `n` is still as the runtime wrote it. -/
+theorem next_kept (h : At S H hl ws room t) (l : n < ms.length) : t.mem (S.slots.slotPtr n) = S.slots.sPre.mem (S.slots.slotPtr n) := by
+  have v := S.slots.validInput
+  have l' : n < S.slots.specs.length := by rw [TxSlotBundle.specs, txAccSpecs_length]; exact l
+  have p := v.accPtr_toNat (Nat.le_of_lt l')
+  have a := after_nat S
+  have p' := v.accPtr_toNat (Nat.le_refl _)
+  have m := accOffsetNat_mono (Nat.le_of_lt l') (Nat.le_refl _)
+  refine h.keep _ ?_ ?_
+  · change STACK_MEM_HI.toNat ≤ (accPtr ACC_MEM_LO S.slots.specs n).toNat
+    rw [p]; exact Nat.le_trans (by decide : STACK_MEM_HI.toNat ≤ ACC_MEM_LO.toNat) (by omega)
+  · rintro ⟨k, hk, kn, lo, hi⟩
+    have hk' : k < S.slots.specs.length := by rw [TxSlotBundle.specs, txAccSpecs_length]; exact hk
+    have nd : (S.slots.specs[k]'hk').isDup = false := S.slots.hNonDup ⟨k, hk⟩ (S.full _ kn)
+    have q := v.accPtr_toNat (Nat.le_of_lt hk')
+    have st := accOffsetNat_succ hk'
+    have mo := accOffsetNat_mono (accs := S.slots.specs) (i := k + 1) (j := n) kn (Nat.le_of_lt l')
+    have ge := CpiCallerFrame.nonDup_stride_ge v hk' nd
+    obtain ⟨_, bk, dk⟩ := slot_nat S hk (S.full _ kn)
+    have len : (S.slots.specs[k]'hk').dataLen.toNat = (S.slots.acct ⟨k, hk⟩).data.size := by
+      have e := (txAccSpecs_nonDup_fields c ms sg hk nd).2.2.2.2.2.2
+      change (S.slots.specs[k]'hk').dataLen = UInt64.ofNat (S.slots.acct ⟨k, hk⟩).data.size at e
+      rw [e, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+    change (accPtr ACC_MEM_LO S.slots.specs k).toNat + 88 + _ + _ < _ at bk
+    change (dataPtr (S.slots.slotPtr k)).toNat = (accPtr ACC_MEM_LO S.slots.specs k).toNat + 88 at dk
+    change (accPtr ACC_MEM_LO S.slots.specs n).toNat < _ at hi
+    omega
+theorem again_no (h : At S H hl ws room t) (l : n < ms.length) (a : Again S n) {f : Unit → SolanaM Unit} {e : UInt64} :
+    Sim S H hl ((AccountView.requireNonDup (S.slots.slotPtr n) e >>= f) t) (.err e) :=
+  ⟨_, fails_bind (requireNonDup_rejects_dup_preserves_state _ _ _ (by rw [next_kept h l]; exact a))⟩
 /-- The marker of a repeated account, read by hand: something else than the marker of a new one. -/
-theorem again_raw (S : Prefix n c ms sg ix pid) {cpi : VerifyCpiHandler} {j : Nat} {p q : UInt64} (hp : p = S.slots.slotPtr j + q) (hq : q.toNat = 0) :
-    rawLoadU8 p (S.slots.sPreCpi cpi) = .ok (S.slots.sPre.mem (S.slots.slotPtr j)) (S.slots.sPreCpi cpi) := by
+theorem again_raw (h : At S H hl ws room t) (l : n < ms.length) {p q : UInt64} (hp : p = S.slots.slotPtr n + q) (hq : q.toNat = 0) :
+    rawLoadU8 p t = .ok (S.slots.sPre.mem (S.slots.slotPtr n)) t := by
   obtain rfl : q = 0 := UInt64.toNat_inj.mp hq
-  rw [hp, u64_add_0]; rfl
+  rw [hp, u64_add_0]; exact congrArg (SvmStep.ok · t) (next_kept h l)
+/-- An account of which nothing is known. -/
+theorem nonDup_if (p : AccountView) (e : UInt64) (t : SvmState) : AccountView.requireNonDup p e t = if t.mem p = ABI.nonDupMarker then .ok () t else .err e t := by
+  split
+  · exact (AccountView.requireNonDup_ok_iff _ _ _ _).mpr ⟨‹_›, rfl⟩
+  · exact requireNonDup_rejects_dup_preserves_state _ _ _ ‹_›
 
 theorem count_few (b : AgaveTxBounds c ms sg ix) {N : Nat} (short : ms.length < N) {k : UInt64} (l : Nat.ble N k.toNat = true) : (k ≤ UInt64.ofNat ms.length) = False := by
   have := Nat.lt_of_le_of_lt b.1 (by decide : MAX_TX_ACCOUNTS < 2 ^ 64)
@@ -1353,12 +1392,13 @@ theorem cases_none {Q : Nat → Prop} : ∀ j, j < 0 → Q j := fun _ h => absur
 theorem cases_next {Q : Nat → Prop} {k : Nat} (a : ∀ j, j < k → Q j) (b : Q k) : ∀ j, j < k + 1 → Q j := fun j h =>
   (Nat.lt_succ_iff_lt_or_eq.mp h).elim (a j) fun e => e ▸ b
 
-def Errs (T : Res n) : Prop := ∃ e, T = .err e
-theorem errs_err {e : UInt64} : Errs (.err e : Res n) := ⟨e, rfl⟩
-theorem errs_ite {C : Prop} [Decidable C] {T T' : Res n} (a : Errs T) (b : Errs T') : Errs (if C then T else T') := by split <;> assumption
-/-- A run that only has error leaves. -/
-theorem refused {S : Prefix n c ms sg ix pid} {hl : n ≤ ms.length} {r : SvmStep Unit} {T : Res n} (h : Errs T) (s : Sim S H hl r T) : ∃ e t, r = .err e t := by
-  obtain ⟨e, rfl⟩ := h; exact ⟨e, s⟩
+/-! Every end of a run is an error, whichever: the reader then keeps only `.fails` instead of a tree. -/
+theorem fails_err {r : SvmStep Unit} {e : UInt64} (s : Sim S H hl r (.err e)) : Sim S H hl r .fails := ⟨e, s⟩
+theorem fails_ite {r : SvmStep Unit} {C : Prop} [Decidable C] {T T' : Res n} (s : Sim S H hl r (if C then T else T'))
+    (a : Sim S H hl r T → Sim S H hl r .fails) (b : Sim S H hl r T' → Sim S H hl r .fails) : Sim S H hl r .fails := by
+  split at s
+  · exact a s
+  · exact b s
 /-- Too few accounts, or a repeated one among the first `N`: all of these end in an error. -/
 theorem split_refused {N : Nat} {P : Prop} (b : AgaveTxBounds c ms sg ix) (a : ms.length < N → P)
     (k : ∀ j, j < N → N ≤ ms.length → ∀ S : Prefix j c ms sg ix pid, Again S j → P) :

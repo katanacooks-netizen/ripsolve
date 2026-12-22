@@ -419,8 +419,7 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
       okVal (← mkAppM c.lem #[c.pf, hp, rflNat k])
     | .slot i =>
       if w == 1 && k == 0 && (e.again.map (·.1)) == some i then
-        start
-        return ← okVal (← mkAppOptM ``again_raw #[none, none, none, none, none, none, e.S, e.cpi, mkNatLit i, p, o, hp, rflNat 0])
+        return ← okVal (← mkAppM ``again_raw #[now.h, ← isThere e, hp, rflNat 0])
       let l ← match w, k with
         | 1, 0 => pure ``rd_marker | 1, 1 => pure ``hdr_signer | 1, 2 => pure ``hdr_writable | 1, 3 => pure ``hdr_executable
         | 8, 40 => pure ``hdr_owner0 | 8, 48 => pure ``hdr_owner1 | 8, 56 => pure ``hdr_owner2 | 8, 64 => pure ``hdr_owner3
@@ -474,7 +473,9 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
   | (``AccountView.nextCursor, #[s]) =>
     start
     let k ← slotOf s
-    unless k < e.count do refuse "account beyond the given account count" m
+    unless k < e.count do
+      if e.refuse then throwError "the program also goes on with fewer accounts: it accepts more than one account count"
+      refuse "account beyond the given account count" m
     return some (.val (mkSlot e (k + 1)) (← mkAppM ``next_at #[e.cpi, e.S, e.countH, mkNatLit k, rflTrue]))
   | (``Input.skipAccounts, #[s, r]) =>
     start
@@ -486,13 +487,21 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
     unless (← lit? d) == some k do refuse "account parsing" m
     unless k ≤ e.count do refuse "account beyond the given account count" m
     okVal (← mkAppM ``skip_at #[e.cpi, e.S, e.countH, mkRawNatLit k, ← mkExpectedTypeHint (rflNat k) (← mkEq (← mkAppM ``UInt64.toNat #[d]) (mkRawNatLit k)), rflTrue])
-  | (``AccountView.requireNonDup, #[s, er]) => okVal (← mkAppM ``rd_nonDup #[now.h, ← slotIn s, er])
+  | (``AccountView.requireNonDup, #[s, er]) =>
+    if e.refuse then
+      let (b, o, _) ← ptr s
+      if let .slot k := b then if e.n ≤ k && (← lit? o) == some 0 then
+        let C ← mkEq (← mkAppM ``SvmState.mem #[now.t, s]) (mkConst ``ABI.nonDupMarker)
+        return some (.guard C (mkConst ``Unit.unit) er (← mkAppM ``nonDup_if #[s, er, now.t]))
+    okVal (← mkAppM ``rd_nonDup #[now.h, ← slotIn s, er])
   | (``AccountView.isSigner, #[s]) => okVal (← mkAppM ``rd_signer #[now.h, ← slotIn s])
   | (``AccountView.isWritable, #[s]) => okVal (← mkAppM ``rd_writable #[now.h, ← slotIn s])
   | (``AccountView.dataLen, #[s]) => okVal (← mkAppM ``rd_size #[now.h, ← slotIn s])
   | (``pubkeyEq, #[p, q]) =>
-    let (_, ha) ← key now p
-    let (_, hb) ← key now q
+    -- where only a refusal is to be shown, a key of an unknown account is just what memory holds
+    let keyOr (p : Expr) : M Expr := do try return (← key now p).2 catch err => if e.refuse then mkEqRefl (← mkAppM ``readPubkey #[now.t, p]) else throw err
+    let ha ← keyOr p
+    let hb ← keyOr q
     okVal (← mkAppM ``rd_keyEq #[ha, hb])
   | (``rawLoadU8, #[p]) => load 1 p ``byteArrayRead ``raw_8 (some ``raw_ix8)
   | (``rawLoadU32, #[p]) => load 4 p ``byteArrayReadU32 ``raw_32 none
@@ -538,7 +547,10 @@ def rule (now : Now) (m : Expr) : M (Option Step) := do
         return some (.eff as[as.size - 3]! now.ws (now.room - 40) r)
     return none
   | _ => return none
-where mkSlot (e : Env) (k : Nat) : Expr :=
+where
+  /-- the slot after the first `n` exists -/
+  isThere (e : Env) : MetaM Expr := do mkAppM ``Nat.lt_of_lt_of_le #[← mkExpectedTypeHint (le (e.n + 1) e.count) (← mkAppM ``LT.lt #[mkNatLit e.n, mkNatLit e.count]), e.countH]
+  mkSlot (e : Env) (k : Nat) : Expr :=
   let s := e.pre  -- `S.slots.sPreCpi cpi`
   mkAppN (mkConst ``TxSlotBundle.slotPtr) (s.getAppArgs.pop.push (mkNatLit k))
 
@@ -624,7 +636,11 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
       trace s!"checking {(← ppExpr m).pretty.take 160}"
       kernel (.thmDecl { name := ← mkFreshUserName `step, levelParams := [], type := ty', value := p' })
       trace "ok"
-    return (T, ← mkExpectedTypeHint p ty)
+    let p ← mkExpectedTypeHint p ty
+    if e.refuse && !T.isAppOf ``Res.fails then
+      let T' := mkApp (mkConst ``Res.fails) (mkNatLit e.n)
+      return (T', ← mkExpectedTypeHint (← weaken (mkApp m now.t) p T) (sim T'))
+    return (T, p)
   let leaf : M Unit := modify fun s => { s with leaves := s.leaves + 1 }
   let nE := mkNatLit e.n
   let err (er : Expr) : Expr := mkApp2 (mkConst ``Res.err) nE er
@@ -641,6 +657,9 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
     return ← hint T p
   match m.getAppFnArgs with
   | (``Pure.pure, _) =>
+    if e.refuse then
+      if let some (j, _) := e.again then throwError "account {j} may repeat an earlier one: on some path to a success the program never checks its duplicate marker. If that path can be taken, the statement needs another role than .distinct for it"
+      throwError "the program also succeeds with fewer accounts"
     leaf
     let T := mkApp2 (mkConst ``Res.done) nE now.ws
     hint T (← mkAppM ``ends #[now.h])
@@ -737,9 +756,8 @@ partial def run (now : Now) (m : Expr) : M (Expr × Expr) := do
       if let some (j, a) := e.again then if let (``AccountView.requireNonDup, #[s, er]) := q.getAppFnArgs then
         let (b, o, _) ← ptr s
         if b == .slot j && (← lit? o) == some 0 then
-          unless ← withReducible (isDefEq now.t e.pre) do refuse "account parsing after the state changed" m
           leaf
-          return ← hint (err er) (← mkAppOptM ``again_no #[some e.cpi, none, none, none, none, none, none, e.S, e.cpi, none, a, f, e.hl, er])
+          return ← hint (err er) (← mkAppOptM ``again_no ((e.base ++ #[now.ws, mkRawNatLit now.room, now.t, now.h, ← rule.isThere e, a, f, er]).map some))
       if let .const g _ := q.getAppFn then if e.stops.contains g then
         let some (p₀, _, _, b) := now.stk | refuse "call without a stack buffer" q
         leaf
@@ -878,6 +896,17 @@ where
       mkAppM ``nz_data #[e.S, e.hl, iE, mkRawNatLit l, hp, rflNat k, ← fits now (k + l) size p]
     | .ix => mkAppM ``nz_ix #[e.S, mkRawNatLit l, hp, rflNat k, ← fits now (k + l) (← mkAppM ``ByteArray.size #[e.ix]) p]
     | _ => refuse "address" p
+  /-- From a tree in which every end is an error to `.fails`. -/
+  weaken (r p T : Expr) : M Expr := do
+    let e ← read
+    let sim (T : Expr) : Expr := mkAppN (mkConst ``Sim) (e.base.extract 0 7 ++ #[e.cpi, e.hl, r, T])
+    match T.getAppFnArgs with
+    | (``Res.err, _) => mkAppM ``fails_err #[p]
+    | (``Res.fails, _) => return p
+    | (``ite, #[_, _, _, A, B]) =>
+      let side (A : Expr) : M Expr := withLocalDeclD `s (sim A) fun s => do mkLambdaFVars #[s] (← weaken r s A)
+      mkAppM ``fails_ite #[p, ← side A, ← side B]
+    | _ => throwError "refusal"
   joined (now : Now) (J body : Expr) : M (Option (Expr × (Expr → Expr → Expr))) := do
     let e ← read
     let .lam _ α _ _ := J | return none
@@ -926,10 +955,6 @@ where
 def simpNames : List Name := [``decide_eq_true_eq, ``false_and, ``and_false, ``true_and, ``and_true, ``beq_iff_eq, ``bne_iff_ne, ``Bool.and_eq_true, ``Bool.or_eq_true, ``Bool.not_eq_true',
   ``Bool.not_eq_true, ``Bool.not_eq_false', ``decide_eq_false_iff_not, ``beq_eq_false_iff_ne, ``ge_iff_le, ``gt_iff_lt, ``ne_eq, ``Bool.decide_eq_true, ``eq_self, ``Bool.true_eq_false, ``true_and, ``and_true, ``Bool.false_eq_true]
 
-partial def errs (T : Expr) : MetaM Expr := do
-  if T.isAppOfArity ``ite 5 then mkAppOptM ``errs_ite #[none, some (T.getArg! 1), some (T.getArg! 2), none, none, some (← errs (T.getArg! 3)), some (← errs (T.getArg! 4))]
-  else mkAppOptM ``errs_err #[T.getAppArgs[0]!, T.appArg!]
-
 def opEq (ix : Expr) (k : Nat) : MetaM (Expr × Expr) := do
   let v := mkApp3 (mkConst ``OfNat.ofNat [0]) (mkConst ``UInt8) (mkRawNatLit k) (.app (mkConst ``UInt8.instOfNat) (mkRawNatLit k))
   return (v, ← mkEq (← mkAppM ``byteArrayRead #[ix, mkRawNatLit 0]) v)
@@ -958,6 +983,10 @@ def refusals (prog : Expr) (N : Nat) (op : Option Nat) (name : Name) : MetaM Uni
     let S₀ ← mkAppOptM ``anyone #[none, none, none, none, some pid, some b]
     let go (hop : Array (Nat × Expr × Expr)) : MetaM Unit := do
       let procs := #[← Simp.getSimprocs]
+      -- `∃ e t, .. = .err e t`, spelled for the untouched input
+      let fails (pf : Expr) : MetaM Expr := do
+        let ty ← instantiateMVars (← inferType pf)
+        mkExpectedTypeHint (← instantiateMVars pf) (← whnfD ty)
       -- the run with the first `n` accounts readable
       let one (n : Nat) (S hl : Expr) (simp : Simp.Context) (count : Nat) (countH : Expr) (again : Option (Nat × Expr)) (hs : Array Expr) : MetaM Expr := do
         let inp ← mkAppOptM ``inp #[none, c, ms, sg, ix, pid, hl]
@@ -965,8 +994,8 @@ def refusals (prog : Expr) (N : Nat) (op : Option Nat) (name : Name) : MetaM Uni
         let env : Env := { base := xs.extract 0 5 ++ #[mkNatLit n, S, hl, cpi], cpi, S, hl, x := inp, n, ms, ix, pid, pre, known := hop.toList, stops := [], simp, procs, count, countH, refuse := true, again }
         let h ← mkAppM ``At.start #[S, cpi, hl]
         let ws ← mkAppOptM ``List.nil #[← mkAppM ``Wr #[mkNatLit n]]
-        let ((T, pf), _) ← (run { t := pre, ws, room := 4096, h, facts := ← again.toList.mapM fun (_, a) => return (← whnfD (← inferType a), a) } (prog.beta #[mkConst ``ACC_MEM_LO])).run env |>.run {}
-        mkLambdaFVars hs (← mkAppM ``refused #[← errs (← instantiateMVars T), ← instantiateMVars pf])
+        let ((_, pf), _) ← (run { t := pre, ws, room := 4096, h, facts := ← again.toList.mapM fun (_, a) => return (← whnfD (← inferType a), a) } (prog.beta #[mkConst ``ACC_MEM_LO])).run env |>.run {}
+        mkLambdaFVars hs (← fails pf)
       let short ← withLocalDeclD `h shortT fun h => do
         let few ← (List.range (N + 1)).mapM fun d => do
           let k := N + d
@@ -981,6 +1010,10 @@ def refusals (prog : Expr) (N : Nat) (op : Option Nat) (name : Name) : MetaM Uni
       let mut all ← mkAppOptM ``cases_none #[some Q]
       for j in [0:N] do
         let part ← withLocalDeclD `l longT fun l => do
+          if j == 0 then return ← withLocalDeclD `S (← mkAppM ``HandlerContract.StrictInput.Prefix #[mkNatLit j, c, ms, sg, ix, pid]) fun S => do
+            withLocalDeclD `a (← mkAppM ``Again #[S, mkNatLit j]) fun a => do
+              let pos ← mkAppM ``Nat.lt_of_lt_of_le #[← mkExpectedTypeHint (le 1 N) (← mkAppM ``LT.lt #[mkNatLit 0, mkNatLit N]), l]
+              mkLambdaFVars #[l, S, a] (← mkAppOptM ``again_zero #[none, none, none, none, none, none, S, pos, goal, a])
           withLocalDeclD `S (← mkAppM ``HandlerContract.StrictInput.Prefix #[mkNatLit j, c, ms, sg, ix, pid]) fun S => do
             withLocalDeclD `a (← mkAppM ``Again #[S, mkNatLit j]) fun a => do
               let hl ← mkAppOptM ``fit_of #[mkNatLit j, none, none, l, rflTrue]
@@ -1050,7 +1083,11 @@ elab_rules : command
         kernel (.thmDecl { name := name ++ `reads, levelParams := [], type := ty, value := pf })
         addDecl <| .thmDecl { name := name ++ `reads, levelParams := [], type := ty, value := pf }
         trace "reads ok"
-        let no ← try refusals prog n (o.map (·.getNat)) name; pure "" catch e => pure s!"; NO refusal lemma: {(← e.toMessageData.toString).take 300}"
+        let no ← try refusals prog n (o.map (·.getNat)) name; pure "" catch e =>
+          let why := toString ((← e.toMessageData.toString).take 300)
+          -- for `step_from`, which cannot go on without the lemma
+          addDecl <| .defnDecl { name := name ++ `accepts, levelParams := [], type := mkConst ``String, value := mkStrLit why, hints := .abbrev, safety := .safe }
+          pure s!"; NO refusal lemma: {why}"
         let t2 ← IO.monoMsNow
         let said := m!"{name}: {st.leaves} paths, {st.steps} steps; read {t1 - t0} ms, Lean check {t2 - t1} ms; proof {sz} nodes, tree {← sizeOf v} nodes{no}"
         if no != "" || (← IO.getEnv "ANYLEAN_VERBOSE").isSome then logInfo said
