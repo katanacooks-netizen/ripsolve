@@ -43,4 +43,47 @@ def open_comparison (p : Ptr) : SolanaM Unit := do
   let a ← loadU64 p 8
   SolanaM.require (a >= 5) 7
   storeU64 p 16 a
+def OFFSET : UInt64 := 24
+def OTHER : UInt64 := 8 + 8
+def checked (p : Ptr) : SolanaM UInt64 := do
+  let a ← loadU64 p OTHER
+  pure a
+def isOne (a : UInt64) : SolanaM Unit := SolanaM.require (a == 1) 8
+def rewritten (p : Ptr) : SolanaM UInt64 := do
+  let a ← loadU64 p OTHER
+  isOne a
+  pure a
+def through (p : Ptr) : SolanaM UInt64 := do
+  let a ← checked p
+  pure (a + 1)
+
+/-- The handlers below have their old text; what they call has not. -/
+def open_helperLostCheck (p : Ptr) : SolanaM Unit := do
+  let a ← checked p
+  storeU64 p 16 a
+
+def open_helperOfHelper (p : Ptr) : SolanaM Unit := do
+  let a ← through p
+  storeU64 p 16 a
+
+def open_constant (p : Ptr) : SolanaM Unit := do
+  let a ← loadU64 p OFFSET
+  storeU64 p 16 a
+
+def same_helperRewritten (p : Ptr) : SolanaM Unit := do
+  let a ← rewritten p
+  storeU64 p 16 a
+
+namespace Err
+  def bad : UInt64 := 9
+end Err
+notation "FIELD" => (UInt64.ofNat 24)
+
+def open_errorCode (p : Ptr) : SolanaM Unit := do
+  let a ← loadU64 p 8
+  SolanaM.require (a == 1) Err.bad
+
+def open_notation (p : Ptr) : SolanaM Unit := do
+  let a ← loadU64 p FIELD
+  storeU64 p 16 a
 end Percolator.Tiny

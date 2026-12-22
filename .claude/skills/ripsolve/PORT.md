@@ -11,7 +11,11 @@ The old proofs of the handler go on with `rw [HANDLER_eq]` where they unfolded t
 |---|---|
 | `same HANDLER` | Done. The theorem is in OUT.lean, as plain Lean, checked with the three standard axioms. Do not read or edit it. |
 | `open HANDLER: first difference …` | Read these few lines only. A changed check, field or order: fix the port, unless the change is intended. The same thing written differently: prove that one small step by hand and keep the rest. |
+| `open HANDLER: helper NAME changed since REV` | The handler's text calls NAME, and NAME (a helper, a constant, an error code) is not what it was. Its first difference stands below. If it is only written differently, the tool proves `NAME_eq` itself and says `same`. |
 | `open HANDLER: out of time` | Give it more: `T=900 port.sh …`. If that fails too, the port changes how something is stored (such as one word written for a byte), and that step needs a lemma by hand. |
+
+The old text is read with today's helpers, so every definition it reaches, directly or through others, is compared with its text at REV too, in
+lean-svm as well. Moving one to another file with the same text is fine.
 
 Run it after each handler, not at the end: a difference is cheapest to fix while the port is in front of you. OUT.lean is rewritten by each run, so
 name all handlers that are finished. Handlers must have the form `def NAME (..) : SolanaM Unit := do` at REV.

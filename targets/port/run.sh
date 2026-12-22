@@ -9,7 +9,7 @@ LEAN_PATH=$(printf %s: "$d"/.lake/packages/*/.lake/build/lib/lean) "$(elan which
 names=$(grep -oE '^def (same|open)_\w+' "$root/targets/port/Old.lean" | cut -d' ' -f2)
 "$root/.claude/skills/ripsolve/port.sh" "$d" HEAD $f "$d/Out.lean" $names > said; code=$?; bad=0
 for n in $names; do
-  case $n in same_*) grep -qx "same $n" said || { echo "NOT PROVED $n"; bad=1; };; *) grep -q "^open $n: first difference" said || { echo "NOT REFUSED $n"; bad=1; };; esac
+  case $n in open_helper*|open_constant|open_errorCode|open_notation) grep -qE "^open $n: (helper Percolator.Tiny.(checked|OFFSET|Err.bad)|notation \"FIELD\") changed since REV" said || { echo "CHANGED HELPER NOT NAMED $n"; bad=1; };; same_*) grep -qx "same $n" said || { echo "NOT PROVED $n"; bad=1; };; *) grep -q "^open $n: first difference" said || { echo "NOT REFUSED $n"; bad=1; };; esac
 done
 # the message shows the change itself
 awk '/^open open_droppedCheck/{p=1;next} /^(open|same) /{p=0} p' said | grep -q "= 1\|== 1" || { echo "the dropped check is not in the message"; bad=1; }

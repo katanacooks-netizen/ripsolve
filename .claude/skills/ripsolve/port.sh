@@ -9,16 +9,21 @@ root=$(cd "$(dirname "$(realpath "$0")")/../../.." && pwd)
 project=$(realpath "$1") rev=$2 file=$3 out=$(realpath -m "$4"); shift 4
 lib=$project/.lake/build/lib/lean; module=$(echo "${file%.lean}" | tr / .)
 [ -f "$lib/${file%.lean}.olean" ] || { echo "not compiled: lake build $module"; exit 2; }
-[ "$lib/${file%.lean}.olean" -nt "$project/$file" ] || { echo "$file is newer than its compiled module: lake build $module"; exit 2; }
 built=$(stat -c %Y%s "$lib/${file%.lean}.olean")
 LEAN=$(cd "$project" && elan which lean) || exit 2
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 export LEAN_PATH=$tmp:$lib; for p in "$project"/.lake/packages/*/.lake/build/lib/lean; do LEAN_PATH=$LEAN_PATH:$p; done
 run() { timeout "$1" systemd-run --user --scope -q -p MemoryMax=12G nice "$LEAN" -j1 "${@:2}"; }
 (cd "$root/lean" && run 100 -o "$tmp/PortEq.olean" PortEq.lean) || exit 2
-gen() { python3 "$root/lean/port.py" "$@"; }
-gen "$project" "$rev" "$file" "$module" "$tmp" "$@" || exit 2
-for h in "$@"; do ( run "${T:-300}" "$tmp/$h.lean" > "$tmp/$h.out" 2>&1; echo $? > "$tmp/$h.rc" ) & while [ "$(jobs -rp | wc -l)" -ge 4 ]; do wait -n; done; done; wait
+touch "$tmp/start"
+python3 "$root/lean/port.py" "$project" "$rev" "$file" "$module" "$tmp" "$@" || exit 2
+# the handlers, then every definition they reach that is not what it was at REV, and so on
+todo=("$@")
+while [ ${#todo[@]} -gt 0 ]; do
+  for h in "${todo[@]}"; do ( PORT_USES="$tmp/$h.uses" run "${T:-300}" "$tmp/$h.lean" > "$tmp/$h.out" 2>&1; echo $? > "$tmp/$h.rc" ) & while [ "$(jobs -rp | wc -l)" -ge 4 ]; do wait -n; done; done; wait
+  python3 "$root/lean/port.py" --helpers "$tmp" > "$tmp/next" || exit 2
+  mapfile -t todo < <(grep . "$tmp/next")
+done
 [ "$(stat -c %Y%s "$lib/${file%.lean}.olean" 2>/dev/null)" = "$built" ] || { echo "$module was rebuilt during this run, so nothing is known: run it again after the build"; exit 2; }
 python3 "$root/lean/port.py" --collect "$tmp" "$out" "$@"; code=$?
 [ $code = 1 ] && exit 1

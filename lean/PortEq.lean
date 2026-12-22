@@ -113,7 +113,36 @@ def byState (w : String) : String :=
   let run := "simp only [" ++ ", ".intercalate ((["u", "put", "last", "raw", "rawput", "rawlast"].flatMap (fun k => ["8", "16", "32", "64"].map ("run_" ++ k ++ ·)) ++ ["run_check", "run_ite", "run_done", "and_ite"]).map (w ++ ·) ++ ["Bool.and_eq_true", "decide_eq_true_eq"]) ++ "]"
   s!"(funext s; {run}; repeat' first | with_reducible rfl | refine {w}left_if (by assumption) ?_ | refine {w}right_if (by assumption) ?_ | refine {w}both_if (fun _ => ?_) (fun _ => ?_) | (refine {w}both_call (fun _ _ => ?_); try {run}))"
 
+/-- What the old text means today: every definition outside Lean itself that `e` reaches, with its place in the source and what it mentions. -/
+partial def writeUses (file : String) (e : Expr) : MetaM Unit := do
+  let env ← getEnv
+  let out ← IO.mkRef #[s!"ROOT {" ".intercalate ((consts e).toList.map toString)}"]
+  let seen ← IO.mkRef ({} : NameSet)
+  let rec visit (n : Name) : MetaM Unit := do
+    if (← seen.get).contains n then return
+    seen.modify (·.insert n)
+    let some c := env.find? n | return
+    let place := match env.getModuleIdxFor? n with | some i => toString env.header.moduleNames[i.toNat]! | none => "-"
+    if [`Init, `Lean, `Std].contains place.toName.getRoot then return
+    if ← isProp c.type then return
+    let mut deps := consts c.type
+    if let some v := c.value? (allowOpaque := true) then deps := (consts v).foldl (·.insert ·) deps
+    if let .inductInfo i := c then for k in i.ctors do deps := deps.insert k
+    let line := (← findDeclarationRanges? n).elim 0 (·.selectionRange.pos.line)
+    out.modify (·.push s!"USE {n} {place} {line} {" ".intercalate (deps.toList.map toString)}")
+    for d in deps.toList do visit d
+  for n in (consts e).toList do visit n
+  IO.FS.writeFile file ("\n".intercalate (← out.get).toList ++ "\n")
+
 elab "port_eq" : tactic => do
+  if let some file ← IO.getEnv "PORT_USES" then
+    let some (_, _, r) := (← instantiateMVars (← (← getMainGoal).getType)).eq? | throwError "port_eq: not an equation"
+    writeUses file r
+  -- a constant or a function without state: equal by computing
+  if let some (t, _, _) := (← instantiateMVars (← (← getMainGoal).getType)).eq? then
+    if !(t.isAppOf ``LeanSVM.SolanaM) then
+      evalTactic (← `(tactic| first | rfl | decide | fail "port_eq: not equal by computing"))
+      logInfo "SCRIPT\nfirst | rfl | decide"; return
   let mut script : Array String := #[]
   -- a program that does not import a part of the DSL does not need its rules
   let here := baseLemmas.filter (← getEnv).contains
