@@ -752,7 +752,7 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
     let (mut o, mut txt) = (o, String::new());
     if let Some(t) = &theirs {
         // first with what is missing there; if that does not hold, also with everything that has changed
-        let ours = include_str!("../lean/Percolator/Verify/Ripsolve.lean");
+        let ours = &std::fs::read_to_string(format!("{root}/lean/Percolator/Verify/Ripsolve.lean")).map_err(|e| e.to_string())?;
         for deep in [false, true] {
             let mut moved = spans.clone();
             let new = match crate::carry::carry(&o, &mut moved, ours, t, deep) { Ok(n) => n, Err(d) => return Ok((format!("{}\nnothing written: a statement here uses `{d}`, which the helper in PROJECT lacks; copy {root}/lean/Percolator/Verify/Ripsolve.lean there and rebuild", say.join("\n")), false)) };

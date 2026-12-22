@@ -333,6 +333,47 @@ partial def openScalars (e : Expr) : MetaM Expr := do
   let cs ← e.getUsedConstants.filterM scalarTyped
   if cs.isEmpty then return e
   openScalars (← Core.betaReduce (← deltaExpand e cs.contains))
+/-- The field of a record that is written out: `(⟨a, b⟩ : R).x` is `a`. -/
+def readRecords (e : Expr) : MetaM Expr := Core.transform e (post := fun x => do
+  let .const n _ := x.getAppFn | return .continue
+  let some info := (← getEnv).getProjectionFnInfo? n | return .continue
+  let args := x.getAppArgs
+  if args.size ≤ info.numParams then return .continue
+  let .const c _ := args[info.numParams]!.getAppFn | return .continue
+  if c != info.ctorName || args[info.numParams]!.getAppNumArgs ≤ info.numParams + info.i then return .continue
+  return .done (mkAppN (args[info.numParams]!.getArg! (info.numParams + info.i)) (args.extract (info.numParams + 1) args.size)).headBeta)
+/-- Two records are equal when their fields are. -/
+elab "split_records" : tactic => do
+  let cs ← withMainContext do
+    let mut a : Array Name := (← instantiateMVars (← getMainTarget)).getUsedConstants
+    for h in ← getLCtx do if !h.isImplementationDetail then a := a ++ (← instantiateMVars h.type).getUsedConstants
+    a.filterM fun c => do
+      let some (.ctorInfo i) := (← getEnv).find? c | return false
+      return c != ``Prod.mk && isStructure (← getEnv) i.induct && ![`Init, `Std, `Lean, `LeanSVM].contains c.getRoot && (← getEnv).contains (c ++ `injEq)
+  for c in cs.toList.eraseDups do
+    let i := mkIdent (`_root_ ++ c ++ `injEq)
+    evalTactic (← `(tactic| try simp only [$i:ident, and_assoc] at *))
+/-- Whether `e` is `x` or a pair with `x` in it. -/
+partial def partOf (x : FVarId) (e : Expr) : Bool := e == .fvar x || e.isAppOfArity ``Prod.mk 4 && (partOf x e.appFn!.appArg! || partOf x e.appArg!)
+/-- A result with one name, `m.eval = .ok p`, gets one name per field: `p_payout`; for pairs `p_1`, `p_2`. -/
+elab "name_results" : tactic => do
+  repeat
+    let found ← withMainContext do
+      for d in ← getLCtx do
+        if d.isImplementationDetail || (← isProp d.type) then continue
+        let .const c _ := (← whnfR d.type).getAppFn | continue
+        let some info := getStructureInfo? (← getEnv) c | continue
+        let isResult := fun (e : Expr) => (e.find? fun x => x.isAppOfArity ``Except.ok 3 && partOf d.fvarId x.appArg!).isSome
+        let mut used := isResult (← instantiateMVars (← getMainTarget))
+        for h in ← getLCtx do if !h.isImplementationDetail then used := used || isResult (← instantiateMVars h.type)
+        if used then
+          let base := d.userName.eraseMacroScopes.toString
+          let ns := if c == ``Prod then #["1", "2"] else info.fieldNames.map toString
+          return some (d.fvarId, ns.map fun n => Name.mkSimple s!"{base}_{n}")
+      return none
+    let some (x, ns) := found | break
+    let gs ← (← getMainGoal).cases x #[{ varNames := ns.toList }]
+    replaceMainGoal (gs.map (·.mvarId)).toList
 /-- Facts go into the statement, so that everything below sees them. -/
 elab "revert_facts" : tactic => withMainContext do
   let hs ← (← getLCtx).foldlM (init := #[]) fun a d => do if d.isImplementationDetail || !(← isProp d.type) then return a else return a.push d.fvarId
@@ -343,8 +384,11 @@ elab "open_program" : tactic => withMainContext do
   let g ← getMainGoal
   let t ← instantiateMVars (← g.getType)
   let t ← openScalars (← openHandlers t)
-  let used := (computations t).foldl (fun s m => m.getUsedConstants.foldl .insert s) {}
-  let t ← openAll used t
+  let used := (computations t).foldl (fun s m => s ++ m.getUsedConstants) #[]
+  -- one that returns a record is opened: only a number can stay as it is
+  let mut keep : NameSet := {}
+  for n in used do if ← forallTelescope (← getConstInfo n).type fun _ r => return values.contains ((← whnfR r).getAppFn.constName?.getD .anonymous) then keep := keep.insert n
+  let t ← readRecords (← openAll keep t)
   replaceMainGoal [← g.replaceTargetDefEq t]
 /-- Facts back into the context as `g1, g2, ..`; a successful run becomes its conditions and its value. -/
 elab "take_facts" : tactic => do
@@ -414,13 +458,16 @@ elab "unwrap_facts" : tactic => do
 macro "flatten_start " l:tactic : tactic => `(tactic| (
   try dsimp only
   intros
+  name_results
+  try dsimp only at *
   revert_facts
   open_program
   try dsimp only
   one_spelling
   ($l:tactic)
   take_facts
-  try (apply Iff.trans (Has.eval (by has_rule) _))
+  try first | apply Iff.trans (Has.eval (by has_rule) _) | apply (Has.eval (by has_rule) _).mpr
+  split_records
   try to_props
   facts_to_props
   name_choices
