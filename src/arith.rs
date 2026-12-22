@@ -116,16 +116,47 @@ impl Goal {
             self.run(&mut m).map(|_| m)
         }).take(n).collect()
     }
+    /// Samples that satisfy `hyps`: start from the random ones, change an input or two, keep what satisfies no fewer. An input that a failing
+    /// equation determines is set to the value the equation asks for.
+    fn guided(&self, runs: &[Env], hyps: &[V], tries: usize) -> Vec<Env> {
+        let score = |m: &Env| hyps.iter().filter(|h| val(h, m) == Some(1)).count();
+        let mut pool: Vec<(usize, Env)> = runs.iter().map(|m| (score(m), m.clone())).collect();
+        pool.sort_by_key(|x| std::cmp::Reverse(x.0));
+        pool.truncate(48);
+        let lits: Vec<u128> = self.lits.iter().copied().collect();
+        let (mut s, mut good) = (0x2545f4914f6cdd1du64, vec![]);
+        let mut rnd = move || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+        if pool.is_empty() { return good; }
+        for _ in 0..tries {
+            let i = rnd() as usize % pool.len();
+            let mut m = pool[i].1.clone();
+            for _ in 0..1 + rnd() % 2 {
+                let x = &self.inputs[rnd() as usize % self.inputs.len()];
+                let old = m[x];
+                let other = m[&self.inputs[rnd() as usize % self.inputs.len()]];
+                let v = match rnd() % 7 { 0 => 0, 1 => rnd() as u128 % 3, 2 => other, 3 => (old + rnd() as u128 % 5).saturating_sub(2), 4 if !lits.is_empty() => lits[rnd() as usize % lits.len()],
+                    5 => old / 2, _ => (rnd() >> (rnd() % 64)) as u128 };
+                m.insert(x.clone(), v.min(self.top(x)));
+            }
+            if self.run(&mut m).is_none() { continue; }
+            for h in hyps { if val(h, &m) != Some(1) { for x in &self.inputs { if let Some(v) = offers(h, x).iter().find_map(|e| val(e, &m)) { if v <= self.top(x) { m.insert(x.clone(), v); } } } } }
+            if self.run(&mut m).is_none() { continue; }
+            let k = score(&m);
+            if k == hyps.len() { good.push(m.clone()) }
+            if k >= pool[i].0 { pool[i] = (k, m) } else if rnd() % 64 == 0 { let j = (0..pool.len()).max_by_key(|j| pool[*j].0).unwrap(); pool[i] = pool[j].clone() }
+        }
+        good
+    }
     fn say(&self, m: &Env) -> String { self.inputs.iter().map(|x| format!("{x} = {}", m[x])).collect::<Vec<_>>().join(", ") }
 }
 
 // ------------------------------------------------------------------ the prover
-struct Prover<'a> { g: &'a Goal, z: Z3, facts: Vec<Fact>, steps: Vec<Step>, n: usize, seen: BTreeSet<String>, used: BTreeSet<usize> }
+struct Prover<'a> { path: String, runs: &'a [Env], past: Vec<Vec<usize>>, log: Vec<(String, f64, usize)>, g: &'a Goal, z: Z3, facts: Vec<Fact>, steps: Vec<Step>, n: usize, dead: BTreeSet<usize>, used: BTreeSet<usize> }
 impl<'a> Prover<'a> {
-    fn new(g: &'a Goal, path: &str) -> Prover<'a> {
+    fn new(g: &'a Goal, path: &str, runs: &'a [Env]) -> Prover<'a> {
         let mut z = Z3::new(path, 20000);
         for (v, k) in &g.vars { z.say(&if k == "bool" { format!("(declare-const |{v}| Bool)") } else { format!("(declare-const |{v}| Int)(assert (<= 0 |{v}|))") }) }
-        let mut p = Prover { g, z, facts: vec![], steps: vec![], n: 0, seen: BTreeSet::new(), used: BTreeSet::new() };
+        let mut p = Prover { path: path.into(), runs, past: vec![], log: vec![], g, z, facts: vec![], steps: vec![], n: 0, dead: BTreeSet::new(), used: BTreeSet::new() };
         for (n, f) in &g.facts {
             if op(f) == "=" && opaque(&f[1]) { p.steps.push(Step { name: n[1..].into(), op: op(&f[1]).into(), a: f[1][1].clone(), b: f[1][2].clone() }) }
             else { p.add(n.clone(), smt(f), None, lean(f)) }
@@ -135,8 +166,19 @@ impl<'a> Prover<'a> {
             if k == "u8" { p.add(format!("b_{v}"), format!("(<= |{v}| 255)"), Some(format!("{v}.toNat_lt")), String::new()) }
         }
         p.step_facts();
+        p.mark("facts and bounds");
         p
     }
+    /// The same facts in a solver of its own.
+    fn twin(&self) -> Prover<'a> {
+        let mut z = Z3::new(&self.path, 20000);
+        for (v, k) in &self.g.vars { z.say(&if k == "bool" { format!("(declare-const |{v}| Bool)") } else { format!("(declare-const |{v}| Int)(assert (<= 0 |{v}|))") }) }
+        let mut p = Prover { path: self.path.clone(), runs: self.runs, past: vec![], log: vec![], g: self.g, z, facts: vec![], steps: vec![], n: 0, dead: self.dead.clone(), used: BTreeSet::new() };
+        for f in &self.facts { p.add(f.name.clone(), f.smt.clone(), f.have.clone(), f.stmt.clone()) }
+        for s in &self.steps { p.steps.push(Step { name: s.name.clone(), op: s.op.clone(), a: s.a.clone(), b: s.b.clone() }) }
+        p
+    }
+    fn mark(&mut self, what: &str) { let (t, n) = self.log.iter().fold((0., 0), |a, x| (a.0 + x.1, a.1 + x.2)); let (ms, k) = (self.z.ms - t, self.z.n - n); self.log.push((what.into(), ms, k)) }
     fn add(&mut self, name: String, smt: String, have: Option<String>, stmt: String) {
         self.z.say(&format!("(declare-const f{} Bool)(assert (=> f{} {smt}))", self.facts.len(), self.facts.len()));
         self.facts.push(Fact { name, smt, have, stmt });
@@ -147,22 +189,22 @@ impl<'a> Prover<'a> {
         for (i, s) in st.iter().enumerate() {
             let (n, a, b) = (&s.name, smt(&s.a), smt(&s.b));
             if s.op == "*" {
-                self.add(format!("z_{n}"), format!("(=> (or (= {a} 0) (= {b} 0)) (= |{n}| 0))"), Some(format!("mul_zero_or d{n}")), String::new());
+                self.add(format!("z_{n}"), format!("(=> (or (= {a} 0) (= {b} 0)) (= |{n}| 0))"), Some(format!("Ripsolve.Flat.mul_zero_or d{n}")), String::new());
                 if let (Some(x), Some(y)) = (self.upper(&s.a), self.upper(&s.b)) {
                     if let Some(xy) = x.checked_mul(y) {
-                        self.add(format!("m_{n}"), format!("(=> (and (<= {a} {x}) (<= {b} {y})) (<= |{n}| {xy}))"), Some(format!("mul_le {x} {y} d{n}")),
+                        self.add(format!("m_{n}"), format!("(=> (and (<= {a} {x}) (<= {b} {y})) (<= |{n}| {xy}))"), Some(format!("Ripsolve.Flat.mul_le {x} {y} d{n}")),
                             format!("{} ≤ {x} ∧ {} ≤ {y} → {n} ≤ {xy}", lean(&s.a), lean(&s.b)));
                     }
                 }
             }
             if s.op == "/" {
-                self.add(format!("z_{n}"), format!("(=> (= {b} 0) (= |{n}| 0))"), Some(format!("div_zero_of d{n}")), String::new());
-                self.add(format!("m_{n}"), format!("(<= |{n}| {a})"), Some(format!("div_le d{n}")), String::new());
+                self.add(format!("z_{n}"), format!("(=> (= {b} 0) (= |{n}| 0))"), Some(format!("Ripsolve.Flat.div_zero_of d{n}")), String::new());
+                self.add(format!("m_{n}"), format!("(<= |{n}| {a})"), Some(format!("Ripsolve.Flat.div_le d{n}")), String::new());
             }
             for t in st[..i].iter().filter(|t| t.op == s.op) {
                 let (c, d) = (smt(&t.a), smt(&t.b));
-                self.add(format!("a_{n}_{}", t.name), format!("(=> (and (= {a} {c}) (= {b} {d})) (= |{n}| |{}|))", t.name), Some(format!("same2 (· {} ·) d{n} d{}", s.op, t.name)), String::new());
-                if s.op == "*" { self.add(format!("c_{n}_{}", t.name), format!("(=> (and (= {a} {d}) (= {b} {c})) (= |{n}| |{}|))", t.name), Some(format!("same2' d{n} d{}", t.name)), String::new()) }
+                self.add(format!("a_{n}_{}", t.name), format!("(=> (and (= {a} {c}) (= {b} {d})) (= |{n}| |{}|))", t.name), Some(format!("Ripsolve.Flat.same2 (· {} ·) d{n} d{}", s.op, t.name)), String::new());
+                if s.op == "*" { self.add(format!("c_{n}_{}", t.name), format!("(=> (and (= {a} {d}) (= {b} {c})) (= |{n}| |{}|))", t.name), Some(format!("Ripsolve.Flat.same2' d{n} d{}", t.name)), String::new()) }
             }
         }
         self.steps = st;
@@ -176,7 +218,8 @@ impl<'a> Prover<'a> {
         }
         let c: BTreeSet<u128> = self.g.lits.iter().flat_map(|n| [n.saturating_sub(1), *n]).chain([TOP]).collect();
         let t = smt(e);
-        c.into_iter().filter(|c| *c > 1).find(|c| self.core(&[], &format!("(<= {t} {c})")).is_some())
+        let seen = self.runs.iter().filter_map(|m| val(e, m)).max().unwrap_or(0);
+        c.into_iter().filter(|c| *c > 1 && *c >= seen).find(|c| self.core(&[], &format!("(<= {t} {c})")).is_some())
     }
     fn check(&mut self, facts: &[usize], extra: &[String]) -> Ans { let l: Vec<String> = facts.iter().map(|f| format!("f{f}")).chain(extra.iter().cloned()).collect(); self.z.check(&l) }
     fn literal(&mut self, t: &str) -> String { self.n += 1; let l = format!("g{}", self.n); self.z.say(&format!("(declare-const {l} Bool)(assert (=> {l} {t}))")); l }
@@ -186,7 +229,10 @@ impl<'a> Prover<'a> {
         let all: Vec<usize> = (0..self.facts.len()).collect();
         let mut ex = hyps.to_vec();
         ex.push(g.clone());
-        if self.check(&all, &ex) != Ans::Unsat { return None; }
+        // first without the definitions of names already known to equal another one
+        let live: Vec<usize> = all.iter().copied().filter(|i| !self.dead.contains(i)).collect();
+        let known = (0..self.past.len()).rev().take(6).any(|i| { let c = self.past[i].clone(); self.check(&c, &ex) == Ans::Unsat });
+        if !known && (self.dead.is_empty() || self.check(&live, &ex) != Ans::Unsat) && self.check(&all, &ex) != Ans::Unsat { return None; }
         let keep = |c: Vec<String>| -> Vec<String> { c.into_iter().filter(|x| *x != g).collect() };
         let mut c = keep(self.z.core());
         // drop what is not needed: definitions first, found equalities and assumptions last
@@ -198,6 +244,8 @@ impl<'a> Prover<'a> {
             d.push(g.clone());
             if self.z.check(&d) == Ans::Unsat { let k = keep(self.z.core()); c.retain(|x| k.contains(x)); } else { i += 1 }
         }
+        let fs: Vec<usize> = c.iter().filter_map(|x| x.strip_prefix('f')?.parse().ok()).collect();
+        if fs.len() > 4 { self.past.push(fs) }
         Some((c.iter().filter_map(|x| x.strip_prefix('f')?.parse().ok()).collect(), c.iter().filter_map(|x| hyps.iter().position(|h| h == x)).collect()))
     }
     fn names(&mut self, c: &(Vec<usize>, Vec<usize>), h: &str) -> String {
@@ -220,6 +268,7 @@ impl<'a> Prover<'a> {
             let i = self.facts.len();
             self.add(format!("l_{x}"), format!("(= |{x}| |{y}|)"), None, String::new());
             script.push((i, s));
+            for (k, f) in self.facts.iter().enumerate() { if f.name == format!("d{x}") || !f.name.starts_with("l_") && !f.name.starts_with("b_") && f.name.split('_').skip(1).any(|t| t == x) { self.dead.insert(k); } }
         }
     }
     /// Inputs that satisfy `hyps` and break `goal`, checked by running the statement. z3 proposes; each wrong value of a nonlinear step is corrected.
@@ -228,6 +277,7 @@ impl<'a> Prover<'a> {
         for (v, k) in &self.g.vars { z.say(&if k == "bool" { format!("(declare-const |{v}| Bool)") } else { format!("(declare-const |{v}| Int)(assert (<= 0 |{v}|))") }) }
         for f in &self.facts { z.say(&format!("(assert {})", f.smt)) }
         for h in hyps { z.say(&format!("(assert {})", smt(h))) }
+        for s in &self.steps { z.say(&format!("(declare-const |{0}!a| Int)(declare-const |{0}!b| Int)(assert (= |{0}!a| {1}))(assert (= |{0}!b| {2}))", s.name, smt(&s.a), smt(&s.b))) }
         z.say(&format!("(assert (not {}))", smt(goal)));
         let mut why = "z3 cannot decide it".to_string();
         for _ in 0..150 {
@@ -239,11 +289,9 @@ impl<'a> Prover<'a> {
             let mut fixed = false;
             for s in &self.steps {
                 let (a, b) = (smt(&s.a), smt(&s.b));
-                z.say(&format!("(define-fun qa{0} () Int {a})(define-fun qb{0} () Int {b})", ""));
-                let q = z.values(&[format!("|{}|", s.name)]);
-                let k: Vec<u128> = [&a, &b].iter().map(|t| { z.say(""); z.values(&[t.to_string()]).first().copied().unwrap_or(0) }).collect();
+                let k = z.values(&[format!("|{}!a|", s.name), format!("|{}!b|", s.name), format!("|{}|", s.name)]);
                 let real = match s.op.as_str() { "*" => k[0].checked_mul(k[1]), "/" => Some(k[0].checked_div(k[1]).unwrap_or(0)), _ => Some(if k[1] == 0 { k[0] } else { k[0] % k[1] }) };
-                if real == q.first().copied() { continue; }
+                if real == Some(k[2]) { continue; }
                 fixed = true;
                 why = format!("it needs a fact about {} = {} {} {} that has no lemma", s.name, lean(&s.a), s.op, lean(&s.b));
                 z.say(&match s.op.as_str() {
@@ -264,33 +312,53 @@ fn solve(j: &V, z3: &str, who: &str) -> Res<(String, String)> {
     let runs = g.samples(3000);
     let sides: Vec<(&[V], &[V], &str)> = if g.iff { vec![(&g.left, &g.right, "→"), (&g.right, &g.left, "←")] } else { vec![(&g.left, &g.right, "⊢")] };
     let mut gaps = vec![];
+    let mut met = 0;
     for (hy, go, arrow) in &sides {
+        let good = if hy.is_empty() { runs.clone() } else { g.guided(&runs, hy, 12000) };
+        met += good.len();
         for (i, c) in go.iter().enumerate() {
-            if let Some(m) = runs.iter().find(|m| val(c, m) == Some(0) && hy.iter().all(|h| val(h, m) == Some(1))) { gaps.push(format!("{who}: FALSE {arrow} conjunct {}: {}\n  inputs: {}", i + 1, lean(c), g.say(m))) }
+            if let Some(m) = good.iter().find(|m| val(c, m) == Some(0)) { gaps.push(format!("{who}: FALSE {arrow} conjunct {}: {}\n  inputs: {}", i + 1, lean(c), g.say(m))) }
         }
     }
     let tried = t.elapsed();
     if !gaps.is_empty() { return Err(gaps.join("\n")); }
-    let mut p = Prover::new(&g, z3);
+    let mut p = Prover::new(&g, z3, &runs);
     let mut lemmas = vec![];
     p.sweep(&runs, &mut lemmas);
-    let mut parts: Vec<String> = vec![];
-    for (hy, go, arrow) in &sides {
-        let hl: Vec<String> = hy.iter().map(|h| p.literal(&smt(h))).collect();
-        let mut out = vec![];
-        for (i, c) in go.iter().enumerate() {
-            match p.core(&hl, &smt(c)) {
-                Some(k) => out.push(format!("· keep {}; closer", p.names(&k, "h"))),
-                None => gaps.push(match p.refute(z3, hy, c) {
-                    Ok(m) => format!("{who}: FALSE {arrow} conjunct {}: {}\n  inputs: {}", i + 1, lean(c), g.say(&m)),
-                    Err(why) => format!("{who}: GAP {arrow} conjunct {}: {}\n  {why}", i + 1, lean(c)) }),
+    p.mark("equalities");
+    // the conjuncts do not depend on each other: four solvers share them
+    let jobs: Vec<(usize, usize)> = sides.iter().enumerate().flat_map(|(s, x)| (0..x.1.len()).map(move |i| (s, i))).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (sides, jobs, gr, next) = (&sides, &jobs, &g, &next);
+    let done: Vec<(Vec<(usize, Result<String, String>)>, BTreeSet<usize>, f64, usize)> = std::thread::scope(|sc| {
+        let ts: Vec<_> = (0..4).map(|_| { let mut p = p.twin(); sc.spawn(move || {
+            let hl: Vec<Vec<String>> = sides.iter().map(|s| s.0.iter().map(|h| p.literal(&smt(h))).collect()).collect();
+            let mut out = vec![];
+            loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&(s, i)) = jobs.get(k) else { break };
+                let (hy, go, arrow) = &sides[s];
+                out.push((k, match p.core(&hl[s], &smt(&go[i])) {
+                    Some(c) => Ok(format!("· keep {}; closer", p.names(&c, "h"))),
+                    None => Err(match p.refute(z3, hy, &go[i]) {
+                        Ok(m) => format!("{who}: FALSE {arrow} conjunct {}: {}\n  inputs: {}", i + 1, lean(&go[i]), gr.say(&m)),
+                        Err(why) => format!("{who}: GAP {arrow} conjunct {}: {}\n  {why}", i + 1, lean(&go[i])) }) }));
             }
-        }
+            (out, p.used, p.z.ms, p.z.n)
+        }) }).collect();
+        ts.into_iter().map(|t| t.join().expect("worker")).collect()
+    });
+    let mut lines = vec![String::new(); jobs.len()];
+    let (mut wms, mut wn) = (0., 0);
+    for (out, used, ms, n) in done { p.used.extend(used); wms += ms; wn += n; for (k, r) in out { match r { Ok(l) => lines[k] = l, Err(e) => gaps.push(e) } } }
+    if !gaps.is_empty() { return Err(gaps.join("\n")); }
+    p.log.push(("conjuncts on 4 solvers".into(), wms, wn));
+    let mut parts: Vec<String> = vec![];
+    for (s, (hy, go, _)) in sides.iter().enumerate() {
         let refine = if go.len() > 1 { format!("refine ⟨{}⟩\n", vec!["?_"; go.len()].join(", ")) } else { String::new() };
         let intro = if g.iff { let n: Vec<String> = (0..hy.len()).map(|i| format!("h{i}")).collect(); format!("rintro ⟨{}⟩\n", n.join(", ")) } else { String::new() };
-        parts.push(format!("{intro}{refine}{}", out.join("\n")));
+        parts.push(format!("{intro}{refine}{}", jobs.iter().zip(&lines).filter(|(j, _)| j.0 == s).map(|x| x.1.clone()).collect::<Vec<_>>().join("\n")));
     }
-    if !gaps.is_empty() { return Err(gaps.join("\n")); }
     // only what is used, lemmas first to last
     let mut need = p.used.clone();
     let mut body = vec!["flatten".to_string()];
@@ -300,8 +368,8 @@ fn solve(j: &V, z3: &str, who: &str) -> Res<(String, String)> {
     let ind = |s: &str, n: usize| s.lines().map(|l| format!("{}{l}", " ".repeat(n))).collect::<Vec<_>>().join("\n");
     let mut o = ind(&body.join("\n"), 2);
     if g.iff { o.push_str("\n  constructor"); for x in &parts { let x = ind(x, 4); o.push_str(&format!("\n  · {}", x.trim_start())) } } else { o.push('\n'); o.push_str(&ind(&parts[0], 2)) }
-    let info = format!("{who}: {} steps, {} facts, {} equalities used, {} + {} conjuncts; samples {} ms, z3 {:.0} ms in {} calls, all {} ms", g.order.len(), p.facts.len(), need.len(), g.left.len(), g.right.len(),
-        tried.as_millis(), p.z.ms, p.z.n, t.elapsed().as_millis());
+    let info = format!("{who}: {} steps, {} facts, {} equalities used, {} + {} conjuncts; samples {} ms ({met} satisfied a side), all {} ms; z3:{}", g.order.len(), p.facts.len(), need.len(), g.left.len(), g.right.len(),
+        tried.as_millis(), t.elapsed().as_millis(), p.log.iter().map(|x| format!(" {} {:.0} ms / {} calls;", x.0, x.1, x.2)).collect::<String>());
     Ok((o, info))
 }
 

@@ -2,7 +2,7 @@ import Has
 import Lean
 /-! Once-only: turn a statement about 64-bit computations into named steps over natural numbers, each with one operation, and
 print them for ripsolve. It knows no program. The printed names are the ones a proof script sees after `flatten`. -/
-namespace Ripsolve
+namespace Ripsolve.Flat
 open Lean Meta Elab Tactic
 theorem u64_eq (a b : UInt64) : a = b ↔ a.toNat = b.toNat := UInt64.toNat_inj.symm
 theorem u8_eq (a b : UInt8) : a = b ↔ a.toNat = b.toNat := UInt8.toNat_inj.symm
@@ -242,4 +242,4 @@ elab "flat_dump" : tactic => withMainContext do
     fs := fs.push (.arr #[toJson d.userName.toString, ← prop (← instantiateMVars d.type)])
   let g ← prop (← instantiateMVars (← (← getMainGoal).getType))
   logInfo m!"FLAT {(Json.mkObj [("facts", .arr fs), ("goal", g)]).compress}"
-end Ripsolve
+end Ripsolve.Flat
