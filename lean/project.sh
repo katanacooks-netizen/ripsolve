@@ -38,9 +38,9 @@ if [ ! -f "$dump/RipsolveDump.olean" ]; then
   ) 9> .state/prove.lock || exit 2
 fi
 # what killed runs left behind
-for d in .state/run/*/; do [ -d "$d" ] || continue; p=${d#.state/run/}; [ -d "/proc/${p%%-*}" ] || rm -rf "$d"; done
+for d in .state/run/*/; do [ -d "$d" ] || continue; p=${d#.state/run/}; [ -d "/proc/${p%%-*}" ] || rm -rf "$d" || true; done
 # of the compiled folders, keep the three used last of each kind, and those in use
 for kind in '[0-9a-f]*' 'step-*'; do
-  ls -dt .state/dump/$kind/ 2>/dev/null | tail -n +4 | while read -r d; do d=${d%/}; flock -n "$d.lock" rm -rf "$d"; done
+  { ls -dt .state/dump/$kind/ 2>/dev/null || true; } | tail -n +4 | while read -r d; do d=${d%/}; flock -n "$d.lock" rm -rf "$d" || true; done
 done
 find .state/scripts .state/dumps -type f -mtime +14 -delete 2>/dev/null || true
