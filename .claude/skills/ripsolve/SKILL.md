@@ -17,7 +17,7 @@ Then:
 
     .claude/skills/ripsolve/prove.sh PROJECT FILE.lean [OUT.lean]
 
-`PROJECT` is a percolator-lean checkout where the modules that `FILE` imports are already built with `lake build`. The default output is `FILE.proved.lean`. If the helper module `Percolator/Verify/Ripsolve.lean` is missing there, the script says how to add it.
+`PROJECT` is a percolator-lean checkout where the modules that `FILE` imports are already built with `lake build`. The default output is `FILE.proved.lean`. If the helper module `Percolator/Verify/Ripsolve.lean` is missing or older there and the proof needs a newer one, the script writes nothing and says what to copy. That is not a gap: do as it says and run again.
 
 `FILE.lean` holds one or more theorems:
 
@@ -69,6 +69,6 @@ On a gap, try in this order, at most three times:
 - **Can:** `UInt64`, `UInt8`, `Bool` and `Nat` with `+ - * / %`, min, max, comparisons, if-then-else, `∧ ∨ ¬ → ↔`, lean-svm `Scalar` computations (`.eval = .ok …`), products and rounded division.
 - **Any number of operations, in any order:** define one operation as `inductive Step : State → State → Prop`, using the program's own formulas. Prove what each operation keeps `by ripsolve`, then lift it with `Ripsolve.Flat.Runs.keep` (and `ratio_trans` for value per share). `targets/rows/InsNav.lean` is a complete example.
 - **Cannot:** find the induction itself, sums over lists, statements about account bytes or whole transactions, `∃`. For some claims with products of three or more unknowns it reports a gap; bounding the rounded quotient in a theorem of its own usually closes it.
-- Typical time is 3 to 15 seconds, and one to two minutes for a large computation. Runs can go side by side, also in one clone and on the same file (give each its own `OUT`). The theorems of one file are checked together, so put related ones in one file.
+- Typical time is 3 to 15 seconds, and one to two minutes for a large computation. Runs can go side by side, also on the same file with a different `OUT`; put related theorems in one file.
 
 The other commands (`ripsolve PROGRAM feed …`) search for invariants over hand-copied rules in `programs/*.lp`. They are experimental and their answers are not Lean proofs.

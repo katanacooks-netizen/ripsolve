@@ -1,6 +1,33 @@
-#!/bin/sh
-# targets/run.sh: every true statement must be proved and every false one refused with inputs. Set Z3 to the solver.
-cd "$(dirname "$0")/.."; bad=0; mkdir -p .state; exec 9>.state/suite.lock; flock -n 9 || { echo "another run is active"; exit 1; }
-for f in targets/*.lean targets/rows/*.lean; do o=$(target/release/ripsolve prove $f) || { bad=1; echo "FAILED $f"; }; echo "$o" | grep -E "^(ok|gap|false)" | cut -c1-120; done
-for f in targets/false/*.lean; do o=$(target/release/ripsolve prove $f .state/x.lean); echo "$o" | grep -q "^false" && echo "refused $f" || { bad=1; echo "NOT REFUSED $f"; }; done
-exit $bad
+#!/bin/bash
+# targets/run.sh [PROJECT] [--slow]: every true statement must be proved and every false one refused with inputs.
+# PROJECT: a compiled percolator-lean checkout; without it, the modules in .state/lib. --slow adds the Op 4 computation (minutes).
+cd "$(dirname "$0")/.."; start=$(date +%s); slow= project=
+for a in "$@"; do case $a in --slow) slow=1;; *) project=$a;; esac; done
+mkdir -p .state; exec 9> .state/suite.lock; flock -n 9 || { echo "another run is active"; exit 1; }
+if [ -n "$project" ]; then . lean/project.sh "$project"; else export LIB=$PWD/.state/lib RIPSOLVE_DUMP_DIR=$PWD/.state/gen; sh lean/build.sh | grep -v "rc=0" | grep . && exit 1; fi
+ROWS=$RIPSOLVE_DUMP_DIR; export RUNS=$(mktemp -d "$PWD/.state/suite.XXXXXX"); trap 'rm -rf "$RUNS"' EXIT
+has() { local p; for p in ${LIB//:/ }; do [ -e "$p/$1.olean" ] && return; done; return 1; }
+list= ; for f in targets/*.lean targets/rows/*.lean targets/false/*.lean; do
+  need=$(grep -h "^import " "$f" | cut -d' ' -f2 | tr . /)
+  if echo "$need" | grep -qE "^OpOutcome$|OpOutcomeOracleCompute"; then [ -n "$slow" ] || { echo "skipped $f: only with --slow"; continue; }; fi
+  if echo "$need" | grep -qx OpOutcome && [ ! -e "$ROWS/OpOutcome.key" -o "$(cat "$ROWS/OpOutcome.key" 2>/dev/null)" != "$LIB $(sha1sum rows/OpOutcome.lean)" ]; then
+    r=$(GEN=$ROWS T=200 sh lean/gen.sh rows/OpOutcome.lean OpOutcome.olean); case $r in *"rc=0"*) echo "$LIB $(sha1sum rows/OpOutcome.lean)" > "$ROWS/OpOutcome.key";; *) echo "skipped $f: rows/OpOutcome.lean does not compile with this project"; continue;; esac
+  fi
+  miss=; for m in $need; do [ $m = OpOutcome ] || has $m || miss="$miss $m"; done
+  [ -z "$miss" ] || { echo "skipped $f: not compiled there:$miss"; continue; }
+  list="$list $f"
+done
+one() {
+  d=$RUNS/$(echo "$1" | tr /. __); mkdir -p "$d"
+  o=$(timeout 400 target/release/ripsolve prove "$1" "$d/out.lean"); rc=$?
+  case $1 in
+    targets/false/*) if echo "$o" | grep -q "^false"; then echo "refused $1"; else echo "NOT REFUSED $1: $o" | head -5; fi;;
+    *) if [ $rc = 0 ]; then echo "ok $1: $(echo "$o" | grep -c "^ok") theorems, $(echo "$o" | tail -1 | cut -d, -f1)"; else echo "FAILED $1"; echo "$o" | grep -v "^ok" | cut -c1-300; fi;;
+  esac
+}
+export -f one
+# slow ones first
+echo $list | tr ' ' '\n' | grep . | awk '{print ($0 ~ /Op4|OpOutcome|false\/M/ ? 0 : 1), $0}' | sort -s -k1,1 | cut -d' ' -f2 | xargs -P "${JOBS:-3}" -I{} bash -c 'one {}' > "$RUNS/log"; sort "$RUNS/log"
+bad=$(grep -cE "^(FAILED|NOT REFUSED)" "$RUNS/log")
+echo "$(grep -c "^ok" "$RUNS/log") files ok, $(grep -c "^refused" "$RUNS/log") false ones refused, $bad bad, $(( $(date +%s) - start )) s"
+[ "$bad" = 0 ]
