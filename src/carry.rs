@@ -52,8 +52,8 @@ fn swap(text: &str, word: &str, new: &str) -> String {
 fn has(text: &str, word: &str) -> bool { swap(text, word, "") != text }
 
 /// `o` for a project whose helper is `theirs`. `scripts` are the line ranges (from, to) that the tool wrote; they are moved along.
-/// With `deep`, tactics that only use something changed are carried too. Err: a statement needs a definition that the project lacks.
-pub fn carry(o: &str, scripts: &mut [(usize, usize)], ours: &str, theirs: &str, deep: bool) -> Result<String, String> {
+/// A tactic that uses something changed counts as changed. Err: something needed that cannot be carried.
+pub fn carry(o: &str, scripts: &mut [(usize, usize)], ours: &str, theirs: &str) -> Result<String, String> {
     let (all, old) = (blocks(ours), blocks(theirs));
     let had: BTreeMap<&str, &str> = old.iter().map(|b| (b.name.as_str(), b.text.as_str())).collect();
     let lines: Vec<&str> = o.lines().collect();
@@ -63,18 +63,16 @@ pub fn carry(o: &str, scripts: &mut [(usize, usize)], ours: &str, theirs: &str, 
     let full = |b: &Block| format!("Ripsolve.Flat.{}", b.name);
     let new: Vec<&Block> = all.iter().filter(|b| had.get(b.name.as_str()) != Some(&b.text.as_str())).collect();
     let mut need: BTreeSet<&str> = new.iter().filter(|b| if b.tactic { has(&mine, &b.name) } else { has(&mine, &full(b)) || has(&rest, &full(b)) || has(&rest, &b.name) && !had.contains_key(b.name.as_str()) }).map(|b| b.name.as_str()).collect();
-    // what those use: always what is missing there, with `deep` also what is changed or uses something changed
+    // what those use, as far as it is missing or changed there
     let mut changed: BTreeSet<&str> = new.iter().map(|b| b.name.as_str()).collect();
-    if deep {
-        loop {
-            let more: Vec<&str> = all.iter().filter(|b| !changed.contains(b.name.as_str()) && changed.iter().any(|c| has(&b.text, c))).map(|b| b.name.as_str()).collect();
-            if more.is_empty() { break; }
-            changed.extend(more);
-        }
-        need.extend(all.iter().filter(|b| changed.contains(b.name.as_str()) && b.tactic && has(&mine, &b.name)).map(|b| b.name.as_str()));
-    }
     loop {
-        let more: Vec<&str> = all.iter().filter(|b| !need.contains(b.name.as_str()) && (deep && changed.contains(b.name.as_str()) || !had.contains_key(b.name.as_str())) && all.iter().any(|x| need.contains(x.name.as_str()) && (has(&x.text, &b.name) || b.name.starts_with(&format!("{}.", x.name))))).map(|b| b.name.as_str()).collect();
+        let more: Vec<&str> = all.iter().filter(|b| !changed.contains(b.name.as_str()) && changed.iter().any(|c| has(&b.text, c))).map(|b| b.name.as_str()).collect();
+        if more.is_empty() { break; }
+        changed.extend(more);
+    }
+    need.extend(all.iter().filter(|b| changed.contains(b.name.as_str()) && b.tactic && has(&mine, &b.name)).map(|b| b.name.as_str()));
+    loop {
+        let more: Vec<&str> = all.iter().filter(|b| !need.contains(b.name.as_str()) && changed.contains(b.name.as_str()) && all.iter().any(|x| need.contains(x.name.as_str()) && (has(&x.text, &b.name) || b.name.starts_with(&format!("{}.", x.name))))).map(|b| b.name.as_str()).collect();
         if more.is_empty() { break; }
         need.extend(more);
     }

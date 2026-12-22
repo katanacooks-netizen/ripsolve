@@ -16,6 +16,9 @@ key="$DIFFERS $LIB $(stat -c %Y "$lib/Percolator" "$lib/Percolator/Verify" $([ $
 export RIPSOLVE_DUMP_DIR=$PWD/.state/dump/$(printf %s "$key" | sha256sum | cut -c1-16)
 dump=$RIPSOLVE_DUMP_DIR
 [ $DIFFERS = 0 ] || LIB=$dump/lib$packages
+# in_use DIR: this run and what it starts hold DIR until they end, so that the clean-up below leaves it alone
+in_use() { local fd; mkdir -p "${1%/*}"; exec {fd}> "$1.lock"; flock -s $fd; [ ! -d "$1" ] || touch "$1"; }
+in_use "$dump"
 if [ ! -f "$dump/RipsolveDump.olean" ]; then
   mkdir -p "$dump"
   (
@@ -36,3 +39,8 @@ if [ ! -f "$dump/RipsolveDump.olean" ]; then
 fi
 # what killed runs left behind
 for d in .state/run/*/; do [ -d "$d" ] || continue; p=${d#.state/run/}; [ -d "/proc/${p%%-*}" ] || rm -rf "$d"; done
+# of the compiled folders, keep the three used last of each kind, and those in use
+for kind in '[0-9a-f]*' 'step-*'; do
+  ls -dt .state/dump/$kind/ 2>/dev/null | tail -n +4 | while read -r d; do d=${d%/}; flock -n "$d.lock" rm -rf "$d"; done
+done
+find .state/scripts .state/dumps -type f -mtime +14 -delete 2>/dev/null || true

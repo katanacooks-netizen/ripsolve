@@ -587,7 +587,10 @@ fn suggest(p: &mut Prover, hl: &[String], goal: &V, good: &[Env]) -> Vec<String>
     }
     out
 }
-fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, open: &str, deep: bool) -> Res<Verdict> {
+fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, open: &str, deep: bool, workers: usize) -> Res<Verdict> {
+    // the same flattened statement as last time: the same script
+    let file = script_file(cache, open, j);
+    if let Ok(s) = std::fs::read_to_string(&file) { return Ok(Verdict::Script(s)); }
     let mut g = Goal::read(j)?;
     g.names.leaf = names.clone();
     let g = &g;
@@ -597,12 +600,6 @@ fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, open: &s
     let say = |arrow: &str, hy: &[V], c: &V, m: &Env| format!("{arrow} {}\n  at {}", g.names.show(c), g.say(&g.shrink(m, &[&g.given[..], hy].concat(), c)));
     let goods: Vec<Vec<Env>> = std::thread::scope(|sc| { let (g, runs) = (&g, &runs); let t: Vec<_> = sides.iter().map(|s| sc.spawn(move || if s.0.is_empty() { runs.to_vec() } else { g.guided(runs, &[&g.given[..], s.0].concat(), 9000) })).collect(); t.into_iter().map(|t| t.join().unwrap()).collect() });
     for ((hy, go, arrow), good) in sides.iter().zip(&goods) { for c in go.iter() { if let Some(m) = good.iter().find(|m| val(c, m) == Some(0)) { return Ok(Verdict::False(say(arrow, hy, c, m))); } } }
-    // the same flattened statement as last time: the same script
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (open, j.to_string(), include_str!("arith.rs"), include_str!("../lean/Percolator/Verify/Ripsolve.lean")).hash(&mut h);
-    let file = format!("{cache}/{:016x}", h.finish());
-    if let Ok(s) = std::fs::read_to_string(&file) { return Ok(Verdict::Script(s)); }
     let mut p = Prover::new(&g, z3, &runs);
     let mut lemmas = vec![];
     p.sweep(&runs, &mut lemmas);
@@ -611,7 +608,7 @@ fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, open: &s
     let next = std::sync::atomic::AtomicUsize::new(0);
     let (sides, jobs, next, say, goods) = (&sides, &jobs, &next, &say, &goods);
     let done: Vec<(Vec<(usize, Result<String, Verdict>)>, BTreeSet<usize>)> = std::thread::scope(|sc| {
-        let ts: Vec<_> = (0..4.min(jobs.len())).map(|_| { let mut p = p.twin(); sc.spawn(move || {
+        let ts: Vec<_> = (0..workers.min(jobs.len())).map(|_| { let mut p = p.twin(); sc.spawn(move || {
             let hl: Vec<Vec<String>> = sides.iter().map(|s| s.0.iter().map(|h| p.literal(&smt(h))).collect()).collect();
             let mut out = vec![];
             loop {
@@ -649,12 +646,49 @@ fn solve(j: &V, z3: &str, names: &HashMap<String, String>, cache: &str, open: &s
     let ind = |s: &str, n: usize| s.lines().map(|l| format!("{}{l}", " ".repeat(n))).collect::<Vec<_>>().join("\n");
     let mut o = ind(&body.join("\n"), 2);
     if g.iff { o.push_str("\n  constructor"); for x in &parts { let x = ind(x, 4); o.push_str(&format!("\n  · {}", x.trim_start())) } } else { o.push('\n'); o.push_str(&ind(&parts[0], 2)) }
-    // other runs read the cache: a script appears whole or not at all
-    let part = format!("{file}.{}", std::process::id());
-    let _ = std::fs::write(&part, &o).and_then(|()| std::fs::rename(&part, &file));
+    keep_whole(&file, &o);
     Ok(Verdict::Script(o))
 }
 
+type Dump = (V, HashMap<String, String>);
+/// The helper and the printer of this clone, read once per run: a pull needs no rebuild for them, and what depends on them is not reused.
+fn lean_side(root: &str) -> &'static (String, String) {
+    static T: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    T.get_or_init(|| { let read = |f: &str| std::fs::read_to_string(format!("{root}/lean/{f}")).unwrap_or_else(|e| panic!("lean/{f}: {e}")); (read("Percolator/Verify/Ripsolve.lean"), read("RipsolveDump.lean")) })
+}
+fn script_file(cache: &str, open: &str, j: &V) -> String { format!("{cache}/{:016x}", hash(&(open, j.to_string(), include_str!("arith.rs"), lean_side("")))) }
+/// Other runs read the caches: a file appears whole or not at all.
+fn keep_whole(file: &str, text: &str) { let part = format!("{file}.{}", std::process::id()); let _ = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, file)); }
+fn hash(x: &impl std::hash::Hash) -> u64 { use std::hash::Hasher; let mut h = std::collections::hash_map::DefaultHasher::new(); x.hash(&mut h); h.finish() }
+/// Changes when any compiled module that Lean can import here changes.
+fn modules_key(root: &str) -> u64 {
+    fn walk(d: &std::path::Path, out: &mut Vec<(String, u64, u128)>) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            let Ok(m) = std::fs::metadata(&p) else { continue };
+            if m.is_dir() { walk(&p, out) } else if p.extension().is_some_and(|x| x == "olean") { out.push((p.display().to_string(), m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos()))) }
+        }
+    }
+    let mut all = vec![];
+    for d in std::env::var("LIB").unwrap_or_else(|_| format!("{root}/.state/lib")).split(':') { walk(std::path::Path::new(d), &mut all) }
+    all.sort();
+    hash(&all)
+}
+/// `f(i, threads it may use)` for all i below n, four at a time, results in order, each with its seconds.
+fn side_by_side(n: usize, f: impl Fn(usize, usize) -> Res<Verdict> + Sync) -> Res<Vec<(Verdict, f64)>> {
+    let (outer, next) = (n.clamp(1, 4), std::sync::atomic::AtomicUsize::new(0));
+    let mut out: Vec<(usize, Res<(Verdict, f64)>)> = std::thread::scope(|s| {
+        let t: Vec<_> = (0..outer).map(|_| s.spawn(|| { let mut out = vec![]; loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= n { return out; }
+            let t = std::time::Instant::now();
+            out.push((i, f(i, 4 / outer).map(|v| (v, t.elapsed().as_secs_f64()))));
+        } })).collect();
+        t.into_iter().flat_map(|t| t.join().expect("solver")).collect()
+    });
+    out.sort_by_key(|x| x.0);
+    out.into_iter().map(|x| x.1).collect()
+}
 /// Scratch files of one run. `RIPSOLVE_DUMP_DIR` is a directory with `RipsolveDump.olean`, shared and only read here.
 struct Scratch(std::path::PathBuf);
 impl Scratch {
@@ -668,11 +702,12 @@ impl Scratch {
 impl Drop for Scratch { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 fn lean_run(root: &str, file: &str, theirs: bool) -> Res<String> {
     let dump = std::env::var("RIPSOLVE_DUMP_DIR").unwrap_or_else(|_| format!("{root}/.state/gen"));
-    let r = std::process::Command::new("sh").arg(format!("{root}/lean/gen.sh")).arg(file).env("LIB", if theirs { std::env::var("THEIRS") } else { std::env::var("LIB") }.unwrap_or_else(|_| format!("{root}/.state/lib"))).env("GEN", dump).env("N", "1000000").env("W", "100000000").output().map_err(|e| e.to_string())?;
+    let r = std::process::Command::new("sh").arg(format!("{root}/lean/gen.sh")).arg(file).env("LIB", if theirs { std::env::var("THEIRS") } else { std::env::var("LIB") }.unwrap_or_else(|_| format!("{root}/.state/lib"))).env("GEN", dump).env("LEAN_J", std::env::var("LEAN_J").unwrap_or_else(|_| "4".into())).env("N", "1000000").env("W", "100000000").output().map_err(|e| e.to_string())?;
     Ok(String::from_utf8_lossy(&r.stdout).into_owned())
 }
 /// Replace every `by ripsolve` in `target`, let Lean check the result, and say one thing per theorem. True if all are proved.
 pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
+    lean_side(root);
     let src = std::fs::read_to_string(target).map_err(|e| e.to_string())?;
     // Lean's work limit is per theorem; a script has many small steps
     let at = src.match_indices('\n').map(|(i, _)| i + 1).take_while(|i| src[*i..].starts_with("import ")).last().unwrap_or(0);
@@ -686,43 +721,82 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
     let stem = std::path::Path::new(target).file_stem().unwrap().to_str().unwrap().to_string();
     let probe = format!("{dir}/{stem}.probe.lean");
     let t = std::time::Instant::now();
+    let times = std::env::var("RIPSOLVE_TIMES").is_ok();
+    let stage = |what: &str| if times { eprintln!("{:6.1}s {what}", t.elapsed().as_secs_f64()) };
     let names: Vec<String> = src.match_indices(mark).map(|(i, _)| { let k = src[..i].rfind("theorem ").map_or(0, |k| k + 8); src[k..].split_whitespace().next().unwrap().into() }).collect();
     let error = |l: &str| -> Option<(usize, String)> { let i = l.find(": error")?; let mut c = l[..i].rsplit(':'); c.next()?; Some((c.next()?.parse().ok()?, l[i + 2..].chars().take(200).collect())) };
-    // the statements as named steps, or Lean's complaint
-    let flat = |open: &str| -> Res<Result<Vec<(V, HashMap<String, String>)>, String>> {
-        std::fs::write(&probe, src.replacen("import ", "import RipsolveDump\nimport ", 1).replace(mark, &format!("by\n  {open}_with tell_leaves\n  flat_dump\n  sorry"))).map_err(|e| e.to_string())?;
-        let txt = lean_run(root, &probe, false)?;
-        if let Some((l, e)) = txt.lines().find_map(error) { return Ok(Err(format!("{}, nothing judged: line {} of the file: {e}\n{}", if e.contains("recursion depth") || e.contains("heartbeats") { "UNSUPPORTED: too large for the tool" } else { "invalid statement" }, l.saturating_sub(3), txt.lines().skip_while(|l| !l.contains(": error")).skip(1).take(2).map(|l| l.chars().take(160).collect::<String>()).collect::<Vec<_>>().join("\n")))); }
-        let mut dumps: Vec<(V, HashMap<String, String>)> = vec![];
-        let mut from = 0;
-        for (i, _) in txt.match_indices("FLAT {") {
-            let leaves = txt[from..i].match_indices("LEAF ").filter_map(|(k, _)| { let (n, t) = txt[from + k + 5..].split_once(' ')?; Some((n.into(), serde_json::Deserializer::from_str(t).into_iter::<String>().next()?.ok()?)) }).collect();
-            dumps.push((serde_json::Deserializer::from_str(&txt[i + 5..]).into_iter::<V>().next().unwrap().map_err(|e| e.to_string())?, leaves));
-            from = i;
-        }
-        if dumps.len() != names.len() { return Err(format!("{} theorems but {} flattened statements: {}", names.len(), dumps.len(), txt.lines().last().unwrap_or(""))); }
-        Ok(Ok(dumps))
+    let spot: Vec<usize> = src.match_indices(mark).map(|(i, _)| i).collect();
+    // what a statement may depend on: all above it but the other theorems proved here, whose names no tactic uses unless they carry an attribute
+    let plain = !src.contains("@[") && !src.contains("attribute ");
+    let above = |n: usize| -> String {
+        let (mut t, mut from) = (String::new(), 0);
+        if plain { for &e in &spot[..n] { let k = src[from..e].rfind("theorem ").map_or(e, |k| from + k); t.push_str(&src[from..k]); from = e + mark.len(); } }
+        t + &src[from..spot[n]]
     };
-    let dumps = match flat("flatten")? { Ok(d) => d, Err(e) => return Ok((e, false)) };
+    let mut modules: Option<u64> = None;
+    // the statements `want` as named steps, or Lean's complaint; from the last time if nothing that they depend on has changed
+    let mut flat = |open: &str, want: &[usize]| -> Res<Result<Vec<Dump>, String>> {
+        let lib = *modules.get_or_insert_with(|| modules_key(root));
+        let kept: Vec<String> = want.iter().map(|n| format!("{root}/.state/dumps/{:016x}", hash(&(open, above(*n), lib, lean_side(root))))).collect();
+        let mut got: Vec<Option<Dump>> = kept.iter().map(|f| std::fs::read_to_string(f).ok().and_then(|t| serde_json::from_str(&t).ok())).collect();
+        let miss: Vec<usize> = (0..want.len()).filter(|i| got[*i].is_none()).collect();
+        if !miss.is_empty() {
+            let (mut text, mut from) = (String::new(), 0);
+            for (n, &e) in spot.iter().enumerate() {
+                text.push_str(&src[from..e]);
+                text.push_str(&if miss.iter().any(|i| want[*i] == n) { format!("by ({open}_with tell_leaves; flat_dump; sorry)") } else { "by sorry".into() });
+                from = e + mark.len();
+            }
+            text.push_str(&src[from..]);
+            std::fs::write(&probe, text.replacen("import ", "import RipsolveDump\nimport ", 1)).map_err(|e| e.to_string())?;
+            let txt = lean_run(root, &probe, false)?;
+            if let Some((l, e)) = txt.lines().find_map(error) { return Ok(Err(format!("{}, nothing judged: line {} of the file: {e}\n{}", if e.contains("recursion depth") || e.contains("heartbeats") { "UNSUPPORTED: too large for the tool" } else { "invalid statement" }, l.saturating_sub(3), txt.lines().skip_while(|l| !l.contains(": error")).skip(1).take(2).map(|l| l.chars().take(160).collect::<String>()).collect::<Vec<_>>().join("\n")))); }
+            let mut dumps: Vec<Dump> = vec![];
+            let mut from = 0;
+            for (i, _) in txt.match_indices("FLAT {") {
+                let leaves = txt[from..i].match_indices("LEAF ").filter_map(|(k, _)| { let (n, t) = txt[from + k + 5..].split_once(' ')?; Some((n.into(), serde_json::Deserializer::from_str(t).into_iter::<String>().next()?.ok()?)) }).collect();
+                dumps.push((serde_json::Deserializer::from_str(&txt[i + 5..]).into_iter::<V>().next().unwrap().map_err(|e| e.to_string())?, leaves));
+                from = i;
+            }
+            if dumps.len() != miss.len() { return Err(format!("{} theorems but {} flattened statements: {}", miss.len(), dumps.len(), txt.lines().last().unwrap_or(""))); }
+            let _ = std::fs::create_dir_all(format!("{root}/.state/dumps"));
+            for (i, d) in miss.into_iter().zip(dumps) {
+                keep_whole(&kept[i], &serde_json::to_string(&d).map_err(|e| e.to_string())?);
+                got[i] = Some(d);
+            }
+        }
+        Ok(Ok(got.into_iter().flatten().collect()))
+    };
+    let every: Vec<usize> = (0..names.len()).collect();
+    let dumps = match flat("flatten", &every)? { Ok(d) => d, Err(e) => return Ok((e, false)) };
+    stage("dump");
     let z3 = std::env::var("Z3").unwrap_or_else(|_| format!("{root}/.venv/bin/z3"));
+    let mut found: Vec<(Verdict, f64)> = side_by_side(every.len(), |n, w| solve(&dumps[n].0, &z3, &dumps[n].1, &cache, "flatten", false, w))?;
+    stage("solve");
+    let gaps: Vec<usize> = every.iter().copied().filter(|n| matches!(found[*n].0, Verdict::Gap(_))).collect();
+    if !gaps.is_empty() {
+        // once more with the products multiplied out, at last with products of the known inequalities
+        let wide = flat("expand", &gaps)?.unwrap_or_default();
+        stage("dump with products multiplied out");
+        let more = side_by_side(gaps.len(), |i, w| {
+            let (d, leaf) = &dumps[gaps[i]];
+            if let Some((e, leaf)) = wide.get(i) { if e != d { match solve(e, &z3, leaf, &cache, "expand", false, w)? { Verdict::Gap(_) => {} v => return Ok(v) } } }
+            solve(d, &z3, leaf, &cache, "flatten", true, w)
+        })?;
+        for (n, (v, s)) in gaps.into_iter().zip(more) {
+            // next time without the first attempt
+            if let Verdict::Script(t) = &v { keep_whole(&script_file(&cache, "flatten", &dumps[n].0), t) }
+            let first = std::mem::replace(&mut found[n], (v, 0.)); found[n].1 = first.1 + s; if let Verdict::Gap(_) = found[n].0 { found[n].0 = first.0 }
+        }
+        stage("solve again");
+    }
     let (mut o, mut rest, mut say, mut all) = (String::new(), src.as_str(), vec![], true);
     let mut spans = vec![];
-    let mut wide: Option<Vec<(V, HashMap<String, String>)>> = None;
-    for (n, ((d, leaf), who)) in dumps.iter().zip(&names).enumerate() {
-        let t = std::time::Instant::now();
+    for ((v, ms), who) in found.into_iter().zip(&names) {
         let i = rest.find(mark).unwrap();
         o.push_str(&rest[..i]);
         rest = &rest[i + mark.len()..];
         let from = o.lines().count();
-        let mut v = solve(d, &z3, leaf, &cache, "flatten", false)?;
-        // once more with the products multiplied out
-        if let Verdict::Gap(_) = v {
-            if wide.is_none() { wide = Some(flat("expand")?.unwrap_or_default()) }
-            if let Some((e, leaf)) = wide.as_ref().unwrap().get(n) { if e != d { match solve(e, &z3, leaf, &cache, "expand", false)? { Verdict::Gap(_) => {} w => v = w } } }
-        }
-        // at last with products of the known inequalities
-        if let Verdict::Gap(_) = v { match solve(d, &z3, leaf, &cache, "flatten", true)? { Verdict::Gap(_) => {} w => v = w } }
-        let ms = t.elapsed().as_secs_f64();
         match v {
             Verdict::Script(s) => { o.push_str("by\n"); o.push_str(&s); say.push(format!("ok {who} {ms:.0}s")) }
             Verdict::False(s) => { all = false; o.push_str("by sorry"); say.push(format!("false {who}: {s}")) }
@@ -749,17 +823,12 @@ pub fn prove(root: &str, target: &str, out: &str) -> Res<(String, bool)> {
         if ns.is_empty() { names.iter().chain(&others).map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ") } else { format!("\"{ns}\"") }, names.iter().chain(&others).map(|n| format!("#print axioms {ns}{n}\n")).collect::<String>())).map_err(|e| e.to_string())?;
     lean_run(root, &done, theirs.is_some())
     };
-    let (mut o, mut txt) = (o, String::new());
+    let mut o = o;
     if let Some(t) = &theirs {
-        // first with what is missing there; if that does not hold, also with everything that has changed
-        let ours = &std::fs::read_to_string(format!("{root}/lean/Percolator/Verify/Ripsolve.lean")).map_err(|e| e.to_string())?;
-        for deep in [false, true] {
-            let mut moved = spans.clone();
-            let new = match crate::carry::carry(&o, &mut moved, ours, t, deep) { Ok(n) => n, Err(d) => return Ok((format!("{}\nnothing written: a statement here uses `{d}`, which the helper in PROJECT lacks; copy {root}/lean/Percolator/Verify/Ripsolve.lean there and rebuild", say.join("\n")), false)) };
-            txt = judge(&new)?;
-            if deep || !all || txt.lines().find_map(error).is_none() { o = new; spans = moved; break; }
-        }
-    } else { txt = judge(&o)? }
+        match crate::carry::carry(&o, &mut spans, &lean_side(root).0, t) { Ok(n) => o = n, Err(d) => return Ok((format!("{}\nnothing written: this needs `{d}`, which the helper in PROJECT lacks; copy {root}/lean/Percolator/Verify/Ripsolve.lean there and rebuild", say.join("\n")), false)) }
+    }
+    let txt = judge(&o)?;
+    stage("Lean check");
     let standard = |ax: &str| ax.starts_with("does not depend") || ax.starts_with("depends on axioms") && ax.split('[').nth(1).is_some_and(|l| l.trim_end_matches(']').split(", ").all(|a| ["propext", "Classical.choice", "Quot.sound"].contains(&a)));
     let axioms = |who: &str| txt.split(&format!("'{ns}{who}' ")).nth(1).map(|a| a.split_inclusive(|c| c == ']' || c == '\'').next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or("was not accepted".into());
     if all { for who in &others { let ax = axioms(who); if !standard(&ax) { all = false; say.push(format!("gap {who}, not written by the tool: Lean says it {ax}")) } } }

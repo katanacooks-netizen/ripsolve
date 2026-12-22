@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."; start=$(date +%s); slow= project=
 for a in "$@"; do case $a in --slow) slow=1;; *) project=$a;; esac; done
 mkdir -p .state; exec 9> .state/suite.lock; flock -n 9 || { echo "another run is active"; exit 1; }
 if [ -n "$project" ]; then . lean/project.sh "$project"; else export LIB=$PWD/.state/lib RIPSOLVE_DUMP_DIR=$PWD/.state/gen; sh lean/build.sh | grep -v "rc=0" | grep . && exit 1; fi
-ROWS=$RIPSOLVE_DUMP_DIR; export RUNS=$(mktemp -d "$PWD/.state/suite.XXXXXX"); trap 'rm -rf "$RUNS"' EXIT
+ROWS=$RIPSOLVE_DUMP_DIR; export LEAN_J=2 RUNS=$(mktemp -d "$PWD/.state/suite.XXXXXX"); trap 'rm -rf "$RUNS"' EXIT
 has() { local p; for p in ${LIB//:/ }; do [ -e "$p/$1.olean" ] && return; done; return 1; }
 list= ; for f in targets/*.lean targets/rows/*.lean targets/false/*.lean; do
   need=$(grep -h "^import " "$f" | cut -d' ' -f2 | tr . /)
