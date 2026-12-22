@@ -10,6 +10,7 @@ project=$(realpath "$1") rev=$2 file=$3 out=$(realpath -m "$4"); shift 4
 lib=$project/.lake/build/lib/lean; module=$(echo "${file%.lean}" | tr / .)
 [ -f "$lib/${file%.lean}.olean" ] || { echo "not compiled: lake build $module"; exit 2; }
 [ "$lib/${file%.lean}.olean" -nt "$project/$file" ] || { echo "$file is newer than its compiled module: lake build $module"; exit 2; }
+built=$(stat -c %Y%s "$lib/${file%.lean}.olean")
 LEAN=$(cd "$project" && elan which lean) || exit 2
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 export LEAN_PATH=$tmp:$lib; for p in "$project"/.lake/packages/*/.lake/build/lib/lean; do LEAN_PATH=$LEAN_PATH:$p; done
@@ -18,6 +19,7 @@ run() { timeout "$1" systemd-run --user --scope -q -p MemoryMax=12G nice "$LEAN"
 gen() { python3 "$root/lean/port.py" "$@"; }
 gen "$project" "$rev" "$file" "$module" "$tmp" "$@" || exit 2
 for h in "$@"; do ( run "${T:-300}" "$tmp/$h.lean" > "$tmp/$h.out" 2>&1; echo $? > "$tmp/$h.rc" ) & while [ "$(jobs -rp | wc -l)" -ge 4 ]; do wait -n; done; done; wait
+[ "$(stat -c %Y%s "$lib/${file%.lean}.olean" 2>/dev/null)" = "$built" ] || { echo "$module was rebuilt during this run, so nothing is known: run it again after the build"; exit 2; }
 python3 "$root/lean/port.py" --collect "$tmp" "$out" "$@"; code=$?
 [ $code = 1 ] && exit 1
 # the finished file alone, and only the three standard axioms

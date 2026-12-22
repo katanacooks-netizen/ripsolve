@@ -10,7 +10,7 @@ def write(project, rev, path, module, out, *names):
     src = subprocess.run(['git', '-C', project, 'show', f'{rev}:{path}'], capture_output=True, text=True, check=True).stdout.split('\n')
     space = next(l.split()[1] for l in src if l.startswith('namespace '))
     opens = [m[0].rstrip() for m in re.finditer(r'^open .*\n(?: +.*\n)*', '\n'.join(src) + '\n', re.M) if not m[0].rstrip().endswith(' in')]
-    top = [f'import {module}', f'namespace {space}', *dict.fromkeys(opens), *OPTIONS]
+    top = [f'import {module}', 'import LeanSVM.Verify.Query', f'namespace {space}', *dict.fromkeys(opens), *OPTIONS]
     for n in names:
         i = next((k for k, l in enumerate(src) if re.match(rf'(@\[.*\] )?def {n}\b', l)), None)
         if i is None: sys.exit(f'no def {n} in {path} at {rev}')

@@ -78,7 +78,8 @@ def unfoldable (lib : Bool) (n : Name) : MetaM Bool := do
     -- small helpers of lean-svm, only when the program's own definitions are used up
     unless lib && root == `LeanSVM && (← forallTelescopeReducing d.type fun _ t => return [``LeanSVM.SolanaM, ``LeanSVM.SvmStep, ``LeanSVM.Verify.Query, ``LeanSVM.Writes].any t.getAppFn.isConstOf) do return false
   if (← isProp d.type) || (← isInstance n) || isRecCore env n || isCasesOnRecursor env n || isNoConfusion env n || env.isProjectionFn n || (← isMatcher n) then return false
-  if (d.value.find? fun e => e.isConst && (e.constName! == ``WellFounded.fix || e.constName!.getString! == "brecOn")).isSome then return false
+  -- an unfolded recursion would be unfolded again without end
+  if ← isRecursiveDefinition n then return false
   return d.type.isForall || !(d.type.isConst)
 
 /-- The same term with every bound variable named by its depth, so that only real differences show. -/
