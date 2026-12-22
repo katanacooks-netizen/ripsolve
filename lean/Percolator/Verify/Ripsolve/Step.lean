@@ -15,8 +15,8 @@ theorem rule_ite {n : Nat} {En : Prop} {W : List (Wr n)} {C : Prop} [Decidable C
   split
   · exact a ‹_›
   · exact b ‹_›
-theorem wr_congr {n : Nat} {i : Fin n} {o : Nat} {v w : UInt64} {ws vs : List (Wr n)} (h : v = w) (t : ws = vs) :
-    (⟨i, o, u64ToLeBytes v⟩ :: ws : List (Wr n)) = ⟨i, o, u64ToLeBytes w⟩ :: vs := by rw [h, t]
+theorem wr_congr {n : Nat} {i : Fin n} {o : Nat} {v w : List UInt8} {ws vs : List (Wr n)} (h : v = w) (t : ws = vs) :
+    (⟨i, o, v⟩ :: ws : List (Wr n)) = ⟨i, o, w⟩ :: vs := by rw [h, t]
 
 theorem ran {c : Chain} {ms : List TxAccMeta} {sg : List Pubkey} {ix : ByteArray} {pid : Pubkey} {n : Nat}
     {S : StrictInput.Prefix n c ms sg ix pid} {hl : n ≤ ms.length} {prog : Ptr → SolanaM Unit} {T : Res n} {En : Prop} {W : List (Wr n)}
@@ -80,6 +80,13 @@ partial def items (e : Expr) : Option (List Expr) :=
   | (``List.cons, #[_, a, l]) => (a :: ·) <$> items l
   | _ => none
 
+/-- The same for a list in the statement, which can be put together with `++`. -/
+partial def itemsOf (e : Expr) : MetaM (Option (List Expr)) := do
+  match (← whnf e).getAppFnArgs with
+  | (``List.nil, _) => return some []
+  | (``List.cons, #[_, a, l]) => return (← itemsOf l).map (a :: ·)
+  | _ => return none
+
 def num (e : Expr) : MetaM (Option Nat) := do return (← withTransparency .all (whnf e)).rawNatLit?
 
 partial def walkRule (R T : Expr) (facts : List (Expr × Expr)) (k : List (Expr × Expr) → Expr → Expr → MetaM Expr) : MetaM Expr := do
@@ -89,6 +96,16 @@ partial def walkRule (R T : Expr) (facts : List (Expr × Expr)) (k : List (Expr 
     let #[n, En, W] := R.getAppArgs | throwError "rule"
     mkAppOptM ``rule_ite #[n, En, W, C, i, A, B, ← side C A, ← side (mkApp (Lean.mkConst ``Not) C) B]
   | _ => k facts T (.app R T)
+
+/-- For the bytes `v` and `w` of one field: `f`, `a` and `b` with `v = f a` and `w = f b`. -/
+def field (v w : Expr) : MetaM (Option (Expr × Expr × Expr)) := do
+  match v.getAppFnArgs, w.getAppFnArgs with
+  | (``List.cons, #[t, a, l]), (``List.cons, #[_, b, l']) =>
+    if l.isAppOf ``List.nil && l'.isAppOf ``List.nil then return some (← withLocalDeclD `x t fun x => do mkLambdaFVars #[x] (← mkAppM ``List.cons #[x, l]), a, b) else return none
+  | (``List.replicate, #[t, m, z]), (``List.replicate, #[_, m', z']) =>
+    if (← num m) == (← num m') then return some (.app (mkApp (Lean.mkConst ``List.replicate [0]) t) m, z, z') else return none
+  | (f, #[a]), (g, #[b]) => if f == g && [``u64ToLeBytes, ``u32ToLeBytes, ``pubkeyToBytes].contains f then return some (v.getAppFn, a, b) else return none
+  | _, _ => return none
 
 /-- What the leaves need to know about the transaction. -/
 def setup (c ms sg ix pid hl op after : Expr) (n : Nat) (b : Expr) : MetaM Ctx := do
@@ -135,7 +152,7 @@ def stepWith (nm : Ident) (expected : Expr) (finish : Array Expr → Ctx → Exp
         | (``Res.err, _) => mkExpectedTypeHint (← close facts (mkApp (Lean.mkConst ``Not) En')) want
         | (``Res.done, #[_, ws]) =>
           let some mine := items ws | throwError "writes"
-          let some spec := items W' | throwError "the written fields must be a plain list:{indentExpr W'}"
+          let some spec ← itemsOf W' | throwError "the written fields must be a plain list:{indentExpr W'}"
           let order : MetaM Unit := throwError "Effect must list the fields that the handler writes, in its order"
           if mine.length != spec.length then order
           let mut eqs := []
@@ -143,10 +160,11 @@ def stepWith (nm : Ident) (expected : Expr) (finish : Array Expr → Ctx → Exp
             let #[_, i, o, v] := a.getAppArgs | throwError "write"
             let #[_, j, q, w] := (← whnf b).getAppArgs | throwError "write"
             unless (← isDefEq i j) && (← num o) == (← num q) do order
-            let (``u64ToLeBytes, #[v]) := v.getAppFnArgs | throwError "only 8-byte fields are supported"
-            let (``u64ToLeBytes, #[w]) := w.getAppFnArgs | throwError "only 8-byte fields are supported"
-            eqs := (i, o, v, w) :: eqs
-          let goal ← eqs.foldlM (init := Lean.mkConst ``True) fun E (_, _, v, w) => return mkAnd (← mkEq v w) E
+            let w ← if w.isAppOf ``List.cons || v.isAppOf w.getAppFn.constName! then pure w else whnf w
+            -- the value written, and the bytes as a function of it
+            let some (f, v', w') ← field v w | throwError "Effect and the handler write a field of another width at offset {← num o} of account {i}:{indentExpr v}\nand{indentExpr w}"
+            eqs := (i, o, v, w, f, v', w') :: eqs
+          let goal ← eqs.foldlM (init := Lean.mkConst ``True) fun E (_, _, _, _, _, v, w) => return mkAnd (← mkEq v w) E
           let p ← close facts (mkAnd En' goal)
           let mut q ← mkAppM ``And.right #[p]
           let mut hs := []
@@ -154,8 +172,8 @@ def stepWith (nm : Ident) (expected : Expr) (finish : Array Expr → Ctx → Exp
             hs := (← mkAppM ``And.left #[q]) :: hs
             q ← mkAppM ``And.right #[q]
           let mut l ← mkEqRefl none_
-          for ((i, o, v, w), h) in eqs.zip hs do
-            l ← mkAppOptM ``wr_congr #[mkNatLit n, i, o, v, w, none, none, h, l]
+          for ((i, o, v, w, f, _, _), h) in eqs.zip hs do
+            l ← mkAppOptM ``wr_congr #[mkNatLit n, i, o, v, w, none, none, ← mkExpectedTypeHint (← mkCongrArg f h) (← mkEq v w), l]
           mkExpectedTypeHint (← mkAppM ``And.intro #[← mkAppM ``And.left #[p], l]) want
         | _ => throwError "this tree stops at a call"
       finish xs x T En W (← leaves.get)

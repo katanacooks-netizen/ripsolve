@@ -90,6 +90,7 @@ def wordsOfWrites (known : Array (Nat × Name)) (ws : List Expr) : MetaM Message
   let ls ← ws.mapM fun w => do
     let #[_, i, o, v] := w.getAppArgs | return s!"{← ppExpr w}"
     let (some i, some o) := (← lit? (← mkAppM ``Fin.val #[i]), ← num o) | return s!"{← ppExpr w}"
+    if let (``List.replicate, #[_, m, _]) := v.getAppFnArgs then return s!"account {i}: {(← num m).getD 0} bytes from {o} on become zero"
     return s!"{← fieldName known i o "field"} := {(← words known (if v.isAppOf ``List.cons then v.getArg! 1 else v.appArg!)).1}"
   return m!"{"\n  ".intercalate ls}"
 
@@ -359,7 +360,7 @@ elab "why_from " nm:ident "[" xs:(ident " = " num),* "]" : term <= expected => d
         throwError "WHY the op ACCEPTS this state, but Enabled is false.\n  Enabled asks: {p}{sides}{← values vals}"
       | (``Res.done, #[_, ws]), none =>
         let some mine := items ws | throwError "writes"
-        let some spec := items (← whnf (← openLocal W)) | throwError "writes"
+        let some spec ← itemsOf (← openLocal W) | throwError "writes"
         for a in mine.reverse, b in spec do
           let #[_, i, o, v] := a.getAppArgs | throwError "write"
           let w := (← whnf b).getAppArgs[3]!

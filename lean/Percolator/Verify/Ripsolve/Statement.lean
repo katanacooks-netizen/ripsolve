@@ -6,7 +6,7 @@ import LeanSVM.Verify.StrictInputCore
 /-!
 # The words of a generated `ExitStepIff` statement
 
-This is the only file of the tool that a reviewer of a statement needs: `put` and `Writes` say which bytes an operation writes, `Can`
+This is the only file of the tool that a reviewer of a statement needs: `put`, `put8`, `put32`, `putKey`, `zeros` and `Writes` say which bytes an operation writes, `Can`
 says that some concrete transaction meets its conditions. Everything next to it only finds and checks proofs.
 -/
 namespace Ripsolve.Any
@@ -29,6 +29,14 @@ def con {n : Nat} (x : Query.Inputs (Fin n)) : List (Wr n) → Contract
 
 /-- One field after the transaction: 8 bytes at `off` of account `i` hold `v`. -/
 def put {n : Nat} (i : Fin n) (off v : UInt64) : Wr n := ⟨i, off.toNat, u64ToLeBytes v⟩
+/-- The same for fields of 1 and 4 bytes, for a public key (32 bytes), and for `len` bytes that become zero. -/
+def put8 {n : Nat} (i : Fin n) (off : UInt64) (v : UInt8) : Wr n := ⟨i, off.toNat, [v]⟩
+def put32 {n : Nat} (i : Fin n) (off : UInt64) (v : UInt32) : Wr n := ⟨i, off.toNat, u32ToLeBytes v⟩
+def putKey {n : Nat} (i : Fin n) (off : UInt64) (k : Pubkey) : Wr n := ⟨i, off.toNat, pubkeyToBytes k⟩
+def zeros {n : Nat} (i : Fin n) (off len : UInt64) : Wr n := ⟨i, off.toNat, List.replicate len.toNat 0⟩
+/-- A public key that the program writes as four words. -/
+def putWords {n : Nat} (i : Fin n) (off : UInt64) (k : Pubkey) : List (Wr n) :=
+  [put i off k.w0, put i (off + 8) k.w1, put i (off + 16) k.w2, put i (off + 24) k.w3]
 /-- The accounts after the transaction: exactly these fields are written, in this order. -/
 def Writes {n : Nat} (W : Query.Inputs (Fin n) → Chain → List (Wr n)) (x : Query.Inputs (Fin n)) (s : Scope) (c : Chain) : Pubkey → Option ChainAcct :=
   (con x (W x c).reverse).commit s c
