@@ -5,24 +5,33 @@ A small Solana program written in Lean 4, built on [ripsolve](https://github.com
 
 **Experimental and unaudited. Do not use it with real funds.**
 
-Status: the five LiteSVM tests pass. The statements in `Proofs.lean` have **not been proved yet**, and `build.sh` has not
-been run from start to finish.
-
 | File | |
 |---|---|
 | `SolanaCounter.lean` | the program |
-| `Proofs.lean` | for each instruction, when it succeeds and what it writes, for ripsolve to prove |
+| `Proofs.lean` | for each instruction, exactly when it succeeds and what it writes |
 | `tests/` | runs the compiled program in LiteSVM, a local Solana runtime |
 | `build.sh` | compiles the program to `build/counter.so` |
 
-## Build and test
+## What is checked
 
-Needs Linux, Rust, and elan with Lean 4.36.0. Clone `percolator-lean` next to this repository, at the first commit in
-`lean/REVS`, and copy `lean/Percolator/Verify/Ripsolve.lean` to `Percolator/Verify/Ripsolve.lean` there. Then, in that checkout:
+* **Proofs:** ripsolve proves all four statements in `Proofs.lean` (initialize, increment, add, reset), and Lean checks the
+  proofs. They are about the Lean program, not about the compiled bytes: the compiler itself is trusted here.
+* **Tests:** five LiteSVM tests run the compiled bytes: normal use, overflow, strangers, a second initialization, and wrong
+  accounts or data.
 
-    lake build @lean-svm/lean-svm LeanSVM.Verify Percolator.Verify.Ripsolve Percolator.Audit.ExitStep
+## Build, test, prove
 
-And in this repository:
+Needs Linux, Rust, Python 3 and elan with Lean 4.36.0. Clone `percolator-lean` next to this repository. The first commit in
+`lean/REVS` is too old for ripsolve's `ExitStep` proofs; this one works:
+
+    git clone https://github.com/aeyakovenko/percolator-lean ../percolator-lean
+    cd ../percolator-lean
+    git checkout 4e3b17c3f127dbac3fa1197d39845a95433bc7fd
+    V=LeanSVM.Verify
+    lake build @lean-svm/lean-svm Percolator.Verify.Ripsolve Percolator.Audit.ExitStep $V.DslEvent $V.DslSubWordAndSize \
+      $V.HandlerCpiWriteback $V.DslGenericEntry $V.StrictInputCore $V.ConstructivePdaTransferAuto
+
+The build needs several GB of memory; `LEAN_NUM_THREADS=2` lowers that. Then, in this repository:
 
     bash solana/build.sh
     (cd solana/tests && cargo test)
