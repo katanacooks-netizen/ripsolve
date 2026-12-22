@@ -2,8 +2,9 @@ import Percolator.Verify.Ripsolve
 import Percolator.Vault.Audit.Vault
 namespace Percolator.Verify.VaultAmmExitTrigger
 open Percolator Percolator.Vault.Audit
-/-- The vault may force an exit from its AMM position exactly when the pending withdrawals exceed its free cash, or when the equity left
-after paying them is below five times the initial margin. -/
+/-- The liquidity part of the condition for forcing the vault out of its AMM position (Op 7), as plain numbers: the pending withdrawals
+exceed its free cash, or the equity left after paying them is below five times the initial margin. Op 7 also needs a pending withdrawal: see
+`ammExitLiquidityShortfall_iff`. -/
 theorem vault_amm_exit_trigger_iff (pendVal freeCap totIm remEq : UInt64) :
     (pendVal > freeCap ∨ (totIm > 0 ∧ totIm > remEq / 5)) ↔
       (freeCap.toNat < pendVal.toNat ∨ remEq.toNat < 5 * totIm.toNat) := by ripsolve

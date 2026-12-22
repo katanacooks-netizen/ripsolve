@@ -39,7 +39,8 @@ theorem kept_step {b p : Nat} {o s t : Queue} (hb : 0 < b) (h : Kept b p o s) (k
   | request r fit => exact ⟨h1, Nat.le_add_right_of_le h2, fit, h4⟩
   | cancel c fit => exact ⟨h1, Nat.le_sub_of_add_le (Nat.add_comm c p ▸ fit), Nat.le_trans (Nat.sub_le ..) h3, h4⟩
   | withdraw w q burn pend pay => have ⟨⟨a, b, c⟩, d⟩ := withdraw_step ⟨h1, h2, h3⟩ burn pend pay; exact ⟨a, b, c, ratio_trans hs h4 d⟩
-/-- Whatever other users do, in any order, a waiting withdrawal (its live value, capped at `cap`) is never paid less than at the start. -/
+/-- Other users' deposits, withdrawal requests, cancels and withdrawals, in any order, never lower what a waiting withdrawal is paid (its
+live value, capped at `cap`). Not covered: insurance fronted to a winner (Op 10, anyone can call it) and bad debt. Both can lower it. -/
 theorem protected_payout_never_shrinks {b p cap : Nat} {x y : Queue} (hb : 0 < b) (run : Runs (OtherStep b p) x y)
     (hs : b ≤ x.shares) (hp : p ≤ x.pending) (hq : x.pending ≤ x.shares) :
     min (insWithdrawPayoutNat b x.cash x.shares) cap ≤ min (insWithdrawPayoutNat b y.cash y.shares) cap :=
