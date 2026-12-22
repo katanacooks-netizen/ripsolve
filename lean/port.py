@@ -4,27 +4,12 @@ port.py PROJECT REV FILE MODULE DIR HANDLER..   one test file per handler: the n
 port.py --collect DIR OUT HANDLER..             answers, and OUT with the proofs that were found"""
 import os, re, subprocess, sys
 OPTIONS = ['set_option linter.unusedSimpArgs false', 'set_option maxRecDepth 8000', 'set_option maxHeartbeats 1000000']
-HELPERS = '''private theorem ite_bind_eq {α β : Type} (c : Prop) [Decidable c] (a b : LeanSVM.SolanaM α) (f : α → LeanSVM.SolanaM β) :
-    ((if c then a else b) >>= f) = if c then a >>= f else b >>= f := by
-  split
-  all_goals rfl
-private theorem bind_done_eq (m : LeanSVM.SolanaM Unit) : (m >>= fun _ => pure ()) = m := by
-  funext s
-  change LeanSVM.SolanaM.bind m (fun _ => LeanSVM.SolanaM.pure ()) s = m s
-  unfold LeanSVM.SolanaM.bind LeanSVM.SolanaM.pure
-  cases m s
-  all_goals rfl
-private theorem require_len_zero (n e : UInt64) : LeanSVM.SolanaM.require (decide (n ≥ 0)) e = pure () := by
-  have h : n ≥ 0 := UInt64.le_iff_toNat_le.mpr (Nat.zero_le _)
-  simp only [h, decide_true]
-  rfl
-private theorem require_len_ofNat (n e : UInt64) : LeanSVM.SolanaM.require (decide (n ≥ UInt64.ofNat 0)) e = pure () :=
-  require_len_zero n e'''
+HELPERS = re.search(r'-- helpers.*?\n(.*?)-- end of helpers', open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'PortEq.lean')).read(), re.S)[1].replace('\ntheorem', '\nprivate theorem').replace('theorem ', 'private theorem ', 1).strip()
 
 def write(project, rev, path, module, out, *names):
     src = subprocess.run(['git', '-C', project, 'show', f'{rev}:{path}'], capture_output=True, text=True, check=True).stdout.split('\n')
     space = next(l.split()[1] for l in src if l.startswith('namespace '))
-    opens = [l for l in src if re.match(r'open ', l) and not l.rstrip().endswith(' in')]
+    opens = [m[0].rstrip() for m in re.finditer(r'^open .*\n(?: +.*\n)*', '\n'.join(src) + '\n', re.M) if not m[0].rstrip().endswith(' in')]
     top = [f'import {module}', f'namespace {space}', *dict.fromkeys(opens), *OPTIONS]
     for n in names:
         i = next((k for k, l in enumerate(src) if re.match(rf'(@\[.*\] )?def {n}\b', l)), None)
@@ -56,7 +41,7 @@ def collect(d, out, *names):
             script = re.split(r'SCRIPT\n', text)[1].strip().split('\n')
             joined = []   # Lean may break a long line of its own message
             for l in script:
-                if re.match(r'(simp only|dsimp only|with_reducible)', l): joined.append(l.strip())
+                if re.match(r'(simp only|dsimp only|with_reducible|\(funext)', l): joined.append(l.strip())
                 else: joined[-1] += ' ' + l.strip()
             done.append(read(n + '.thm') + '\n' + '\n'.join('  ' + l for l in joined)); print(f'same {n}')
         elif rc == 124: print(f'open {n}: out of time')

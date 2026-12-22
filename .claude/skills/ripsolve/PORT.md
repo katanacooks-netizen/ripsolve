@@ -16,5 +16,9 @@ The old proofs of the handler go on with `rw [HANDLER_eq]` where they unfolded t
 Run it after each handler, not at the end: a difference is cheapest to fix while the port is in front of you. OUT.lean is rewritten by each run, so
 name all handlers that are finished. Handlers must have the form `def NAME (..) : SolanaM Unit := do` at REV.
 
-Checked on real ports: Reward 4 of 5 handlers and EWMA `Init`, each in under a minute on a busy machine. Open there: Reward `SubmitBid` (a check that is
-always true), EWMA `Crank` and `TriggerSettle` (a byte stored as part of a word).
+What may differ and still be `same`: names and helpers, the order of reads among the checks (no store or call between), a check that always holds or
+was made before. What may not: a read that moves across a store or a call (they agree only if the accounts do not overlap, which this equality cannot
+assume), the order of stores.
+
+Checked on real ports: all five Reward handlers and EWMA `Init`. Open there: Incentives `InitEpochPool` (reads `cfg`'s key before the stores, not after
+the first one), EWMA `Crank` and `TriggerSettle` (a byte stored as part of a word). `targets/port/run.sh PROJECT` tests this tool.

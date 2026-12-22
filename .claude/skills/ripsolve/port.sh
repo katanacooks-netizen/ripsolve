@@ -14,7 +14,7 @@ LEAN=$(cd "$project" && elan which lean) || exit 2
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 export LEAN_PATH=$tmp:$lib; for p in "$project"/.lake/packages/*/.lake/build/lib/lean; do LEAN_PATH=$LEAN_PATH:$p; done
 run() { timeout "$1" systemd-run --user --scope -q -p MemoryMax=12G nice "$LEAN" -j1 "${@:2}"; }
-run 100 -o "$tmp/PortEq.olean" "$root/lean/PortEq.lean" || exit 2
+(cd "$root/lean" && run 100 -o "$tmp/PortEq.olean" PortEq.lean) || exit 2
 gen() { python3 "$root/lean/port.py" "$@"; }
 gen "$project" "$rev" "$file" "$module" "$tmp" "$@" || exit 2
 for h in "$@"; do ( run "${T:-300}" "$tmp/$h.lean" > "$tmp/$h.out" 2>&1; echo $? > "$tmp/$h.rc" ) & while [ "$(jobs -rp | wc -l)" -ge 4 ]; do wait -n; done; done; wait
